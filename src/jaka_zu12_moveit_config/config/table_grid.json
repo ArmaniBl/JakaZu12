@@ -31,8 +31,8 @@
   },
   "frame": "table_grid",
   "scanner_region": {
-    "from": "O1",
-    "to": "T10",
+    "from": "T11",
+    "to": "P4",
     "source": "operator",
     "placement_calibrated": false,
     "confirmed": false

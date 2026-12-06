@@ -7,13 +7,13 @@ import fcntl
 from pathlib import Path
 
 import rclpy
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from geometry_msgs.msg import Point, TransformStamped
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
-from welding_sim.table_limits import JAKA_TABLE_TOP_M, world_point
+from welding_sim.table_limits import JAKA_TABLE_TOP_M
 
 
 def column_name(index):
@@ -89,9 +89,14 @@ def make_markers(config, show_tabletop=False):
         a, b = addresses[region['from']], addresses[region['to']]
         x0,x1 = sorted((a['x_mm']/1000,b['x_mm']/1000))
         y0,y1 = sorted((a['y_mm']/1000,b['y_mm']/1000))
+        corners = [(x0,y0),(x1,y0),(x1,y1),(x0,y1)]
+        fill = marker('scanner_region', Marker.TRIANGLE_LIST, (.15,.85,1.,.22))
+        fill.scale.x = fill.scale.y = fill.scale.z = 1.
+        fill.points = [Point(x=corners[i][0], y=corners[i][1], z=.0005)
+                       for i in (0, 1, 2, 0, 2, 3)]
         outline = marker('scanner_region', Marker.LINE_STRIP, (.15,.85,1.,1.))
         outline.scale.x = .004
-        outline.points = [Point(x=x,y=y,z=.004) for x,y in [(x0,y0),(x1,y0),(x1,y1),(x0,y1),(x0,y0)]]
+        outline.points = [Point(x=x,y=y,z=.004) for x,y in [*corners, corners[0]]]
         text('scanner_region', f"Scanner {region['from']}..{region['to']} | preview only",
              (x0+x1)/2,y1+.03,.035,size=.02,color=(.15,.85,1.,1.))
     return MarkerArray(markers=markers)
@@ -100,7 +105,11 @@ def make_markers(config, show_tabletop=False):
 class TableGrid(Node):
     def __init__(self):
         super().__init__('table_grid_reference')
-        default = str(Path(get_package_share_directory('ur10_isaac_moveit_config'))/'config/table_grid.json')
+        try:
+            share = get_package_share_directory('jaka_zu12_moveit_config')
+        except PackageNotFoundError:
+            share = get_package_share_directory('ur10_isaac_moveit_config')
+        default = str(Path(share) / 'config/table_grid.json')
         config_path = self.declare_parameter('config', default).value
         config = json.loads(Path(config_path).read_text())
         top_z = self.declare_parameter('top_z', JAKA_TABLE_TOP_M).value
