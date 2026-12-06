@@ -1,0 +1,20 @@
+{
+  "address": "P11",
+  "rim_centers_half_resolution_px": [
+    [
+      260.86,
+      385.27
+    ],
+    [
+      917.94,
+      640.97
+    ]
+  ],
+  "method": "fitEllipse on enclosed dark bore",
+  "old_model_xyz_error_mm": [
+    -3.105450794259127,
+    -1.8245662254633999,
+    0.6255802174085972
+  ],
+  "old_model_error_mm": 3.6557102121310696
+}

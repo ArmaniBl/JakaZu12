@@ -1,0 +1,38 @@
+{
+  "address": "R8",
+  "stereo_pairs": 10821,
+  "preview_points": 10810,
+  "registration": "pending",
+  "preview_model_signature": "table-preview:c03819f69590ceb4f07fe44f925a17ab1519fc3e4ffef75691443cb7a3114225",
+  "preview_basis": "previous stereo model",
+  "motion": [
+    {
+      "camera": 0,
+      "shift_px": [
+        0.016134774129341167,
+        0.015550098119661016
+      ],
+      "response": 0.9864903904343563
+    },
+    {
+      "camera": 1,
+      "shift_px": [
+        -0.007891615810422081,
+        -0.012565877536758308
+      ],
+      "response": 0.9883171945533235
+    }
+  ],
+  "bounds_p02_p98_m": [
+    [
+      -0.06760860167325508,
+      -0.8620754991242526,
+      0.008091705793772417
+    ],
+    [
+      0.14511230786692214,
+      -0.5923616030194063,
+      0.054725784882169046
+    ]
+  ]
+}

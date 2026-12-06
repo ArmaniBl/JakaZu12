@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 from moveit_msgs.msg import RobotState, RobotTrajectory
 from sensor_msgs.msg import JointState
 from trajectory_msgs.msg import JointTrajectoryPoint
-from welding_sim.runner import WeldingRunner
+from welding_sim.profiles import JAKA
+from welding_sim.runner import JointMotionPlanningError, WeldingRunner
 
 
 def state(position):
@@ -82,12 +83,46 @@ class ExecutionStartTests(unittest.TestCase):
             WeldingRunner.prepare_execution(stub, 'pass', trajectory(0))
         self.assertEqual(stub.cartesian.call_count, 3)
 
+    def test_real_lift_replans_with_dedicated_tcp_speed(self):
+        stub = self.stub([0], [0], [0])
+        stub.profile = JAKA
+        waypoints = ['lift waypoint']
+        stub.cartesian_targets['workpiece:lift'] = waypoints
+        stub.cartesian = Mock(return_value=trajectory(0))
+
+        WeldingRunner.prepare_execution(stub, 'workpiece:lift', trajectory(0))
+
+        self.assertEqual(stub.cartesian.call_args.args[1], waypoints)
+        self.assertEqual(stub.cartesian.call_args.kwargs, {'tcp_speed': .08})
+
     def test_moveit_state_is_checked_even_when_feedback_matches(self):
         stub = self.stub([0, 0, 0], [0, 0, 0], [.02, .02, .02])
         with self.assertRaisesRegex(RuntimeError, 'wrist_1_joint'):
             WeldingRunner.prepare_execution(stub, 'pass', trajectory(0))
         self.assertEqual(stub.report['execution_start_checks'][0]['feedback_errors']['wrist_1_joint'], 0)
         self.assertAlmostEqual(stub.report['execution_start_checks'][0]['moveit_errors']['wrist_1_joint'], .02)
+
+    def test_steered_approach_retries_invalid_plan_with_fresh_feedback(self):
+        stub = self.stub([0, .002], [.002], [.002])
+        stage = 'seam_tee_base_front:section_4:approach'
+        stub.report['chosen_orientation'] = {'orientation_profile': 'front_steered'}
+        stub.joint_targets = {stage: {'wrist_1_joint': .5}}
+        stub.joint_motion = Mock(side_effect=[JointMotionPlanningError(-2), trajectory(.002)])
+        safe = WeldingRunner.prepare_execution(stub, stage, trajectory(0))
+        self.assertAlmostEqual(safe.joint_trajectory.points[0].positions[0], .002)
+        self.assertEqual(stub.joint_motion.call_count, 2)
+        self.assertEqual(stub.report['execution_replan_failures'][0]['moveit_error_code'], -2)
+
+    def test_steered_approach_rejects_after_three_invalid_plans(self):
+        stub = self.stub([0, 0, 0], [], [])
+        stage = 'seam_tee_base_front:section_4:approach'
+        stub.report['chosen_orientation'] = {'orientation_profile': 'front_steered'}
+        stub.joint_targets = {stage: {'wrist_1_joint': .5}}
+        stub.joint_motion = Mock(side_effect=JointMotionPlanningError(-2))
+        with self.assertRaisesRegex(RuntimeError, 'section_4.*after 3 attempts'):
+            WeldingRunner.prepare_execution(stub, stage, trajectory(0))
+        self.assertEqual(stub.joint_motion.call_count, 3)
+        stub.call.assert_not_called()
 
     def test_return_pose_is_replanned_from_actual_feedback(self):
         stub = self.stub([.02], [.02], [.02])

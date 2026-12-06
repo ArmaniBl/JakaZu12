@@ -200,7 +200,7 @@ The web panel will pick up the updated scene. Select the required face/edge,
 preview the target, create a **new** plan and inspect the whole torch clearance
 before explicit execution. Old plans/previews must be discarded. The existing
 runner rejects changed workpiece geometry before execution. After completion,
-the real robot retains the configured 25 cm vertical lift behavior.
+the real robot lifts vertically by 50 cm with a TCP speed limit of 80 mm/s.
 
 ## Commissioning status
 

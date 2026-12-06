@@ -28,6 +28,15 @@ class WebTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Settings.parse(payload)
 
+    def test_orientation_timeout_can_use_seam_default_or_full_search(self):
+        args = Settings.parse({'orientation_timeout': None}).argv('/weld.py', 'plan', '/reports')
+        self.assertNotIn('--orientation-timeout', args)
+        args = Settings.parse({'orientation_timeout': 0}).argv('/weld.py', 'plan', '/reports')
+        self.assertEqual(args[args.index('--orientation-timeout') + 1], '0.0')
+        for timeout in (True, -1, 4, 301):
+            with self.assertRaises(ValueError):
+                Settings.parse({'orientation_timeout': timeout})
+
     def test_face_and_edge_geometry_lengths(self):
         edges = box_edges([.3, .3, .2], [-1, 0, .1])
         face = geometry_payload(edges, Settings())

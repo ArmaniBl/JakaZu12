@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -32,8 +33,8 @@ from .robot_view import EXECUTION_DISPLAY_TOPIC
 from .return_pose import load_return_pose
 from .profiles import ISAAC, load_profile
 from .orientation import (
-    aimed_orientations, candidates, orbit_orientations, pipe_plate_orientations, radial_orientations, route_candidates,
-    standoff_orientations, swept_orientations, tilted_orientation,
+    aimed_orientations, candidates, front_contour_candidates, orbit_orientations, pipe_plate_orientations, pipe_target_standoff, radial_orientations, route_candidates, target_seam_orientations,
+    probe_orientations, swept_orientations, tilted_orientation,
 )
 from .workpiece_model import PREVIEW_TYPE
 from .geometry import box_geometry, cylinder_geometry, mesh_geometry
@@ -43,10 +44,32 @@ from .isaac_feedback import IsaacFeedbackCapture
 from .jaka_feedback import FeedbackCapture
 from .operation_lock import welding_operation
 
-PROBE_SPEED_M_S = .01
-PROBE_STANDOFF_M = .008
+PROBE_SPEED_M_S = .02
+JAKA_LIFT_HEIGHT_M = .50
+JAKA_LIFT_SPEED_M_S = .08
+PROBE_STANDOFF_M = .002
+NEAR_PROBE_STANDOFF_M = .001
+JAKA_PROBE_LOWERING_M = .0009
+JAKA_PROBE_GAP_STEP_M = .0001
 CLOSE_WELD_OFFSET_M = .015
 CLOSE_PROBE_APPROACH_M = .020
+
+
+def probe_standoffs(contacts, profile):
+    gaps = np.full(len(contacts), PROBE_STANDOFF_M)
+    if profile.real:
+        gaps -= JAKA_PROBE_LOWERING_M
+        stations = {}
+        for index, contact in enumerate(contacts):
+            stations.setdefault(contact['station'], []).append(index)
+        if len(stations) == 2:
+            xy = np.asarray([contact['position_m'][:2] for contact in contacts])
+            # The JAKA base axis is at X=Y=0 in the planning frame.
+            pairs = list(stations.values())
+            distances = [np.linalg.norm(xy[pair].mean(axis=0)) for pair in pairs]
+            if not np.isclose(*distances):
+                gaps[pairs[np.argmin(distances)]] = NEAR_PROBE_STANDOFF_M
+    return gaps
 
 
 def pose_message(position, orientation):
@@ -101,6 +124,12 @@ def profile_of(node):
 
 def planning_progress(node, phase, completed=0, total=0, viable=0):
     node.get_logger().info(f'Planning progress: {phase} {completed} {total} {viable}')
+
+
+class JointMotionPlanningError(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"Collision-free joint-motion planning failed ({code})")
 
 
 class WeldingRunner(Node):
@@ -237,6 +266,8 @@ class WeldingRunner(Node):
             if name in self.cartesian_targets:
                 if ':probe:' in name:
                     trajectory = self.cartesian(actual, self.cartesian_targets[name], speed_limit=PROBE_SPEED_M_S)
+                elif name == 'workpiece:lift' and profile_of(self).real:
+                    trajectory = self.cartesian(actual, self.cartesian_targets[name], tcp_speed=JAKA_LIFT_SPEED_M_S)
                 else:
                     waypoints = self.cartesian_targets[name]
                     level_pass = any(name == f'{edge.id}:pass_and_retract' and getattr(edge, 'level_tcp', False)
@@ -246,7 +277,22 @@ class WeldingRunner(Node):
                     else:
                         trajectory = self.cartesian(actual, waypoints)
             elif name in joint_targets:
-                trajectory = self.joint_motion(actual, joint_targets[name])
+                try:
+                    trajectory = self.joint_motion(actual, joint_targets[name])
+                except JointMotionPlanningError as error:
+                    steered_approach = (
+                        self.report.get('chosen_orientation', {}).get('orientation_profile')
+                        in ('front_steered', 'front_continuous')
+                        and name.endswith(':approach'))
+                    if not steered_approach or error.code not in (-1, -2, 99999):
+                        raise
+                    self.report.setdefault('execution_replan_failures', []).append(
+                        dict(stage=name, attempt=attempt, moveit_error_code=error.code))
+                    if attempt == 3:
+                        raise RuntimeError(f"{name}: {error} after {attempt} attempts. "
+                                           "Trajectory was not sent") from error
+                    self.get_logger().warning(f"{name}: {error}; retrying from fresh joint feedback")
+                    continue
             if replannable:
                 replanned = self.report.setdefault("feedback_replanned_stages", [])
                 if name not in replanned:
@@ -368,11 +414,13 @@ class WeldingRunner(Node):
         req.goal_constraints = [constraint]
         result = self.call(GetMotionPlan, "/plan_kinematic_path", request).motion_plan_response
         if result.error_code.val != 1:
-            raise RuntimeError(f"Collision-free joint-motion planning failed ({result.error_code.val})")
+            raise JointMotionPlanningError(result.error_code.val)
         return result.trajectory
 
-    def cartesian(self, state, waypoints, *, speed_limit=None, level_z=None, retime=True):
-        speed = self.args.speed if speed_limit is None else min(self.args.speed, speed_limit)
+    def cartesian(self, state, waypoints, *, tcp_speed=None, speed_limit=None, level_z=None, retime=True):
+        speed = self.args.speed if tcp_speed is None else tcp_speed
+        if speed_limit is not None:
+            speed = min(speed, speed_limit)
         request = GetCartesianPath.Request()
         request.header.frame_id = profile_of(self).frame
         request.group_name, request.link_name = profile_of(self).group, profile_of(self).tip
@@ -543,6 +591,42 @@ class WeldingRunner(Node):
     def plan(self, paths):
         return self.plan_best(paths)
 
+    @staticmethod
+    def front_sections(edge, seam, nominal, roll, max_tilt, *, offset, vertical_clearance, steered=False):
+        cuts = {0, len(seam) - 1}
+        for corner in edge.vertices[1:-1]:
+            hits = np.flatnonzero(np.linalg.norm(seam - corner, axis=1) < 1e-8)
+            cuts.update(map(int, hits))
+        cuts = sorted(cuts)
+        sections = []
+        starts = edge.vertices[:-1]
+        spans = np.diff(edge.vertices, axis=0)
+        for i, (first, last) in enumerate(zip(cuts, cuts[1:]), start=1):
+            selected = slice(first, last + 1)
+            segment = replace(edge, id=f'{edge.id}:section_{i}', vertices=seam[[first, last]],
+                              segment_normals=None)
+            midpoint = seam[[first, last]].mean(axis=0)
+            progress = np.clip(np.sum((midpoint-starts)*spans, axis=1) / np.sum(spans**2, axis=1), 0., 1.)
+            nearest = np.argmin(np.linalg.norm(midpoint - (starts + progress[:, None]*spans), axis=1))
+            points = seam[selected] + offset*edge.segment_normals[nearest] + (0., 0., vertical_clearance)
+            _, _, base = segment.path(roll=math.radians(roll))
+            if steered:
+                # The two side welds approach diagonally from the open front.
+                # Each tuple sets extra height, heading from the local outward normal, and wrist roll.
+                rise, heading_deg, wrist_deg = (
+                    (.020, -70., -90.), (.010, -70., 135.), (0., 0., 135.),
+                    (.010, 70., -135.), (0., -45., -90.),
+                )[nearest]
+                azimuth = math.atan2(edge.segment_normals[nearest, 1], edge.segment_normals[nearest, 0])
+                azimuth += math.radians(heading_deg)
+                height = offset * edge.segment_normals[nearest, 2] + vertical_clearance + rise
+                lateral = height * math.tan(math.radians(25.))
+                points = seam[selected] + (lateral * math.cos(azimuth), lateral * math.sin(azimuth), height)
+                base = tilted_orientation(nominal, roll=roll + wrist_deg)
+            aimed = target_seam_orientations(base, nominal, seam[selected], points, max_tilt)
+            sections.append((segment, seam[selected], points, aimed))
+        return sections
+
     def plan_best(self,paths):
         from types import SimpleNamespace
         from .table_limits import require_walls
@@ -551,6 +635,22 @@ class WeldingRunner(Node):
             require_walls(self.initial_scene)
         self.body_clearance = TableClearance(self.remote_parameter('move_group', 'robot_description'),
                                              self.profile, self.planning_floor)
+        probes_requested = any(getattr(self.args, flag, False) for flag in ('probe', 'probe_standoff'))
+        probe_groups = [item['probe_contacts'] for item in self.report.get('selection', [])
+                        if item.get('probe_contacts')]
+        if probes_requested:
+            probe_points = (point_and_gap for contacts in probe_groups
+                            for point_and_gap in zip(contacts, probe_standoffs(contacts, self.profile)))
+            for point, gap in probe_points:
+                target_z = point['position_m'][2] + gap
+                clearance = target_z - self.body_clearance.tabletop
+                if clearance < TABLE_CLEARANCE_M - 1e-9:
+                    point_id = f"{point['station']}{point['side']}"
+                    self.report['probe_height_check'] = dict(
+                        point=point_id, target_z_m=target_z, clearance_m=clearance,
+                        required_clearance_m=TABLE_CLEARANCE_M)
+                    raise RuntimeError(f"CAD probe {point_id}: TCP would be {clearance*1000:.1f} mm "
+                                       f"above the table; requires {TABLE_CLEARANCE_M*1000:.1f} mm")
         automatic=self.args.orientation_mode=='auto'
         options=list(candidates(self.args.tilt,self.args.tilt_direction,self.args.max_tilt)) if automatic else [(self.args.tilt,self.args.tilt_direction,0.)]*(4 if self.profile.real else 1)
         start=self.settled_state()
@@ -558,44 +658,118 @@ class WeldingRunner(Node):
         values=dict(zip(start.joint_state.name,start.joint_state.position))
         original=deepcopy(self.report);publisher=self.display
         self.display=SimpleNamespace(publish=lambda _:None)
-        self.orientation_deadline=time.monotonic()+self.args.orientation_timeout
+        search_started = time.monotonic()
+        budget = self.args.orientation_timeout
+        self.orientation_deadline = search_started + budget if budget else math.inf
         attempts=[];complete=[]
         self.descent_diagnostics = []
-        probes_requested = any(getattr(self.args, flag, False) for flag in ('probe', 'probe_standoff'))
-        has_probe_contacts = any(item.get('probe_contacts') for item in original.get('selection', []))
-        allow_reordering = automatic and not (probes_requested and has_probe_contacts)
-        search = route_candidates(
-            paths, options, self.args.max_tilt, allow_reordering=allow_reordering,
-            near_joint=getattr(self.args, 'offset', math.inf) <= CLOSE_WELD_OFFSET_M)
+        allow_reordering = automatic and not (probes_requested and probe_groups)
+        contour = paths[0][0] if len(paths) == 1 else None
+        continuous_front = self.profile.real and getattr(contour, 'id', None) == 'seam_tee_base_front'
+        if continuous_front:
+            search = front_contour_candidates(paths, options, self.args.max_tilt,
+                                              automatic=automatic, allow_reordering=allow_reordering)
+        else:
+            search = route_candidates(
+                paths, options, self.args.max_tilt, allow_reordering=allow_reordering,
+                near_joint=getattr(self.args, 'offset', math.inf) <= CLOSE_WELD_OFFSET_M,
+                pipe_wrist=self.profile.real)
+        if (self.profile.real and automatic and self.args.max_tilt > 0.
+                and getattr(contour, 'id', None) == 'seam_center'
+                and getattr(contour, 'level_tcp', False)):
+            preferred = [(min(30., self.args.max_tilt), 270., -90.),
+                         (self.args.max_tilt, 270., -90.),
+                         (self.args.max_tilt, 90., 90.)]
+            wave_profiles = [('wave_aimed', 'forward', paths, *angles)
+                             for angles in dict.fromkeys([*preferred, *options]) if angles[0] > 0.]
+            search = [search[0], *wave_profiles, *search[1:]]
+        if not self.profile.real:
+            search = [option for option in search if not option[0].startswith(('pipe_standoff_', 'front_standoff_', 'front_sections_'))]
+        requested_offset = getattr(self.args, 'offset', 0.)
+        adaptive_offset = self.profile.real and automatic and requested_offset > 0
+        factors = (1., .5, .75, 1.25, 1.5) if adaptive_offset else (1.,)
+        # Try the preferred postures throughout the offset range before
+        # spending the search budget on less promising orientations.
+        search = [(variant, factor) for first in range(0, len(search), 4)
+                  for factor in factors for variant in search[first:first + 4]]
         planning_progress(self, 'search', total=len(search))
+        limit_complete = budget or continuous_front
         try:
-            for mode, kind, order, tilt, direction, roll in search:
-                if time.monotonic()>=self.orientation_deadline or len(complete)>=12:break
+            for (mode, kind, order, tilt, direction, roll), factor in search:
+                if time.monotonic() >= self.orientation_deadline or (limit_complete and len(complete) >= 12):
+                    break
                 self.report=deepcopy(original);self.cartesian_targets={};self.joint_targets={}
                 self.anchor_only = mode != 'fixed' or kind != 'forward'
-                candidate = []
-                for edge, seam, points, q in order:
-                    if mode == 'radial':
-                        orientation = radial_orientations(
-                            q, seam, edge.radial_offset_center, edge.outward, tilt, roll)
-                    elif mode == 'orbit':
-                        orientation = orbit_orientations(
-                            q, seam, edge.radial_offset_center, edge.outward, tilt, roll)
-                    elif mode == 'pipe_plate':
-                        reverse = kind.endswith('_reverse')
-                        ring = seam[::-1] if reverse else seam
-                        orientation = pipe_plate_orientations(q, ring, edge.radial_offset_center, edge.outward)
-                        if reverse:
-                            orientation = orientation[::-1]
-                    elif mode == 'sweep':
-                        orientation = swept_orientations(q, seam, tilt, direction, roll)
-                    elif mode == 'aimed':
-                        orientation = aimed_orientations(q, seam, points, tilt, direction, roll)
-                    else:
-                        orientation = tilted_orientation(q, tilt, direction, roll)
-                    candidate.append((edge, seam, points, orientation))
+                steered_front = mode.startswith('front_steered')
+                front_lift_mm = 0
+                if mode.startswith(('front_continuous_', 'front_steered_', 'front_standoff_', 'front_sections_')):
+                    front_lift_mm = int(mode.rsplit('_', 1)[-1].removesuffix('mm'))
                 entry = dict(tilt_deg=tilt, direction_deg=direction, roll_delta_deg=roll,
-                             path_order=kind, orientation_profile=mode)
+                             path_order=kind, orientation_profile='front_continuous' if continuous_front else mode,
+                             offset_m=requested_offset * factor)
+                if front_lift_mm:
+                    entry['front_lift_mm'] = front_lift_mm
+                try:
+                    candidate = []
+                    for edge, seam, points, q in order:
+                        if factor != 1.:
+                            clearance = np.array([0., 0., self.profile.path_vertical_clearance(edge)])
+                            if getattr(edge, 'radial_offset_center', None) is not None:
+                                points = edge.radial_tool_path(seam, entry['offset_m']) + clearance
+                            else:
+                                origin = seam
+                                if getattr(edge, 'level_tcp', False):
+                                    origin = seam.copy()
+                                    origin[:, 2] = seam[:, 2].max()
+                                points = origin + (points - origin - clearance) * factor + clearance
+                        if mode == 'radial':
+                            orientation = radial_orientations(
+                                q, seam, edge.radial_offset_center, edge.outward, tilt, roll)
+                        elif mode == 'orbit':
+                            orientation = orbit_orientations(
+                                q, seam, edge.radial_offset_center, edge.outward, tilt, roll)
+                        elif mode in ('pipe_plate', 'pipe_plate_smooth') or mode.startswith('pipe_standoff_'):
+                            reverse = kind.endswith('_reverse')
+                            ring = seam[::-1] if reverse else seam
+                            orientation = pipe_plate_orientations(
+                                q, ring, edge.radial_offset_center, edge.outward, smooth=mode != 'pipe_plate')
+                            if reverse:
+                                orientation = orientation[::-1]
+                        elif mode == 'sweep':
+                            orientation = swept_orientations(q, seam, tilt, direction, roll)
+                        elif mode == 'aimed':
+                            orientation = aimed_orientations(q, seam, points, tilt, direction, roll)
+                        else:
+                            orientation = tilted_orientation(q, tilt, direction, roll)
+                        if mode == 'wave_aimed':
+                            # Tilt the torch along an aiming line through the seam
+                            # while keeping the programmed weld height.
+                            away = -rotation(orientation)[:, 2]
+                            points = seam + ((points[:, 2] - seam[:, 2]) / away[2])[:, None] * away
+                        if continuous_front:
+                            points = points + (0., 0., front_lift_mm / 1000.)
+                            direction_to_seam = seam - points
+                            minimum_alignment = math.cos(math.radians(50.))
+                            if np.any(direction_to_seam @ rotation(orientation)[:, 2]
+                                      < minimum_alignment * np.linalg.norm(direction_to_seam, axis=1)):
+                                raise ValueError('Torch axis must point approximately toward the seam')
+                        elif not steered_front and (
+                                self.profile.real or getattr(edge, 'segment_normals', None) is not None):
+                            if mode.startswith('pipe_standoff_'):
+                                rise = .005 if mode == 'pipe_standoff_5mm' else .010
+                                points = pipe_target_standoff(
+                                    orientation, seam, points, edge.radial_offset_center, rise)
+                            elif front_lift_mm:
+                                points = points + (0., 0., front_lift_mm / 1000.)
+                            orientation = target_seam_orientations(
+                                orientation, q, seam, points, self.args.max_tilt)
+                        candidate.append((edge, seam, points, orientation))
+                except ValueError as error:
+                    entry.update(status='failed', error=str(error),
+                                 stage_errors=[dict(stage='aim', error=str(error))])
+                    attempts.append(entry)
+                    planning_progress(self, 'search', len(attempts), len(search), len(complete))
+                    continue
                 for selection, (edge, seam, points, q) in zip(self.report.get('selection', []), candidate):
                     selection.update(seam=seam.tolist(), tool_path=points.tolist(),
                                      orientation_xyzw=(q[0] if q.ndim == 2 else q).tolist())
@@ -604,7 +778,24 @@ class WeldingRunner(Node):
                     if kind != 'forward' and selection.get('probe_contacts'):
                         selection['probe_contacts'] = probe_contacts(self.geometry, edge, seam)
                 try:
-                    stages=self.plan_fixed(candidate)
+                    paths_to_plan = candidate
+                    if steered_front or mode.startswith('front_sections_'):
+                        edge, seam, _, _ = candidate[0]
+                        paths_to_plan = self.front_sections(
+                            edge, seam, order[0][3], roll, self.args.max_tilt,
+                            offset=entry['offset_m'],
+                            vertical_clearance=self.profile.path_vertical_clearance(edge) + front_lift_mm / 1000.,
+                            steered=steered_front)
+                        entry['section_count'] = len(paths_to_plan)
+                        self.report['section_tool_paths'] = [
+                            dict(id=segment.id, tool_path=points.tolist(),
+                                 orientation_xyzw=orientations[0].tolist())
+                            for segment, _, points, orientations in paths_to_plan
+                        ]
+                    plan_options = {'steered_front': True} if steered_front else {}
+                    if factor != 1.:
+                        plan_options['offset'] = entry['offset_m']
+                    stages = self.plan_fixed(paths_to_plan, **plan_options)
                     quality=trajectory_quality(stages,values,self.profile.joints)
                     clearance = self.body_clearance.minimum(stages, start.joint_state)
                     entry['table_clearance'] = clearance
@@ -613,7 +804,7 @@ class WeldingRunner(Node):
                                            f"in {clearance['stage']}: {clearance['clearance_m']*1000:.1f} mm "
                                            f"(requires {TABLE_CLEARANCE_M*1000:.0f} mm)")
                     entry.update(status='planned',quality=quality)
-                    complete.append(dict(stages=stages,quality=quality,report=deepcopy(self.report),paths=candidate,
+                    complete.append(dict(stages=stages,quality=quality,report=deepcopy(self.report),paths=paths_to_plan,
                         cartesian=deepcopy(self.cartesian_targets),joint=deepcopy(self.joint_targets),orientation=entry))
                 except (RuntimeError,ValueError) as error:
                     entry.update(status='failed',error=str(error))
@@ -623,8 +814,18 @@ class WeldingRunner(Node):
         finally:
             self.display=publisher;self.optimization_start=None;self.orientation_deadline=None
             self.anchor_only = False
+        if len(attempts) == len(search):
+            stop_reason = 'all_candidates'
+        elif limit_complete and len(complete) >= 12:
+            stop_reason = 'candidate_limit'
+        else:
+            stop_reason = 'timeout'
+        search_summary = dict(attempted=len(attempts), total=len(search), complete=len(complete),
+                              timeout_sec=budget, elapsed_sec=round(time.monotonic() - search_started, 3),
+                              stop_reason=stop_reason)
         if not complete:
             self.report=original;self.report['orientation_attempts']=attempts
+            self.report['orientation_search'] = search_summary
             diagnostics = self.descent_diagnostics
             self.report['descent_diagnostics'] = diagnostics
             stages = [failure['stage'] for attempt in attempts for failure in attempt['stage_errors']]
@@ -652,6 +853,9 @@ class WeldingRunner(Node):
             if contacts:
                 detail += '; sampled descent target contacts: ' + ', '.join(
                     f'{first} / {second}' for first, second in contacts[:4])
+            if stop_reason == 'timeout':
+                raise RuntimeError(f'Orientation search reached its {budget:g} s time limit after '
+                                   f'{len(attempts)}/{len(search)} attempts: {detail}. See planning report.')
             raise RuntimeError(f'No complete route after {len(attempts)} orientation attempts: {detail}. See planning report.')
         actual=self.fresh_state();current=dict(zip(actual.joint_state.name,actual.joint_state.position))
         if max(abs(current[j]-values[j]) for j in self.profile.joints)>.005:
@@ -665,9 +869,14 @@ class WeldingRunner(Node):
         self.check_world_collisions_enabled(scene)
         self.get_logger().info('Planning whole-body collision validation for the selected route')
         validation_failures = []
-        for best in sorted(complete, key=lambda item: item['quality']['cost']):
+        for best in sorted(complete, key=lambda item: (
+                'section_count' in item['orientation'],
+                abs(item['orientation']['offset_m'] - requested_offset),
+                item['orientation'].get('front_lift_mm', 0),
+                item['quality']['cost'])):
             self.report = best['report']
-            self.report.update(orientation_attempts=attempts, descent_diagnostics=self.descent_diagnostics,
+            self.report.update(orientation_attempts=attempts, orientation_search=search_summary,
+                               descent_diagnostics=self.descent_diagnostics,
                                chosen_orientation=best['orientation'], optimization=dict(
                                    quality=best['quality'], complete_candidates=len(complete),
                                    scope='best sampled complete route; no global optimality guarantee'),
@@ -697,61 +906,88 @@ class WeldingRunner(Node):
     def plan_probe(self, state, edge, contacts, orientation):
         """Plan every probe approach, target and retreat before allowing motion."""
         stages = []
-        use_standoff = getattr(self.args, 'probe_standoff', False)
-        standoff = PROBE_STANDOFF_M if use_standoff else 0.
-        vertical_clearance = profile_of(self).path_vertical_clearance(edge)
-        target_motion = 'standoff' if use_standoff or vertical_clearance else 'contact'
-        targets = np.array([np.asarray(contact['position_m']) + standoff * np.asarray(contact['normal'])
-                            for contact in contacts]).reshape(-1, 3)
-        targets[:, 2] += vertical_clearance
-        if use_standoff and getattr(edge, 'level_tcp', False) and len(targets):
-            targets[:, 2] = targets[:, 2].max()
-        probe_orientations = []
+        targets = np.asarray([contact['position_m'] for contact in contacts], dtype=float).reshape(-1, 3)
+        profile = profile_of(self)
+        gaps = probe_standoffs(contacts, profile)
+        targets[:, 2] += gaps
+        chosen_probe_angles = []
         deadline = getattr(self, 'orientation_deadline', None)
-        for contact, target in zip(contacts, targets):
+        tabletop_check = getattr(self, 'body_clearance', None)
+        probe_angles = (orientation, *probe_orientations())
+        for index, (contact, target, gap) in enumerate(zip(contacts, targets, gaps)):
             point_id = f"{contact['station']}{contact['side']}"
             prefix = f'{edge.id}:probe:{point_id}'
             normal = np.asarray(contact['normal'])
-            pre = target + self.args.clearance * normal
-            variants = [(orientation, pre)]
-            search = (use_standoff and getattr(self.args, 'orientation_mode', None) == 'auto'
-                      and getattr(self.args, 'offset', math.inf) <= CLOSE_WELD_OFFSET_M
-                      and not getattr(edge, 'level_tcp', False))
-            if search:
-                positions = [pre]
-                if self.args.clearance > CLOSE_PROBE_APPROACH_M:
-                    close_pre = target + CLOSE_PROBE_APPROACH_M * normal
-                    positions.insert(0, close_pre)
-                    variants.append((orientation, close_pre))
-                variants.extend((q, position) for q in standoff_orientations(normal, self.args.max_tilt)
-                                for position in positions)
+            approach_reference = target + (0., 0., PROBE_STANDOFF_M - gap)
+            pre = approach_reference + self.args.clearance * normal
+            positions = [pre]
+            if (getattr(self.args, 'offset', math.inf) <= CLOSE_WELD_OFFSET_M
+                    and not getattr(edge, 'level_tcp', False)
+                    and self.args.clearance > CLOSE_PROBE_APPROACH_M):
+                positions.insert(0, approach_reference + CLOSE_PROBE_APPROACH_M * normal)
+
+            def plan_stroke(approach, approached, position, q, destination):
+                nonlocal motion
+                local_stages = [(f'{prefix}:approach', approach)]
+                local_waypoints = {}
+                for motion, endpoint in (('standoff', destination), ('retract', position)):
+                    name = f'{prefix}:{motion}'
+                    waypoints = [pose_message(endpoint, q)]
+                    trajectory = self.cartesian(approached, waypoints, speed_limit=PROBE_SPEED_M_S)
+                    local_waypoints[name] = waypoints
+                    local_stages.append((name, trajectory))
+                    approached = self.end_state(approached, trajectory)
+                if tabletop_check is not None:
+                    clearance = tabletop_check.minimum(local_stages, state.joint_state)
+                    if clearance['clearance_m'] < TABLE_CLEARANCE_M:
+                        raise RuntimeError('CAD probing violates the minimum tabletop clearance')
+                return approached, local_stages, local_waypoints
+
+            variants = ((q, position) for q in probe_angles for position in positions)
+            failure = None
             for q, position in variants:
                 motion = 'approach'
                 try:
                     approach = self.approach(state, position, q)
                     approached = self.end_state(state, approach)
-                    local_stages = [(f'{prefix}:approach', approach)]
-                    local_waypoints = {}
-                    for motion, destination in ((target_motion, target), ('retract', position)):
-                        name = f'{prefix}:{motion}'
-                        waypoints = [pose_message(destination, q)]
-                        trajectory = self.cartesian(approached, waypoints, speed_limit=PROBE_SPEED_M_S)
-                        local_waypoints[name] = waypoints
-                        local_stages.append((name, trajectory))
-                        approached = self.end_state(approached, trajectory)
-                    if search:
-                        clearance = self.body_clearance.minimum(local_stages, state.joint_state)
-                        if clearance['clearance_m'] < TABLE_CLEARANCE_M:
-                            raise RuntimeError('CAD probing violates the minimum tabletop clearance')
+                    selected_gap = gap
+                    try:
+                        result = plan_stroke(approach, approached, position, q, target)
+                    except RuntimeError:
+                        if not profile.real or gap >= PROBE_STANDOFF_M:
+                            raise
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise
+                        selected_gap = PROBE_STANDOFF_M
+                        result = plan_stroke(approach, approached, position, q, approach_reference)
                 except RuntimeError as error:
                     failure = error
                     if deadline is not None and time.monotonic() >= deadline:
                         break
                     continue
-                state = approached
+
+                if profile.real:
+                    # Keep the verified stroke as a fallback if smaller gaps fail.
+                    nominal = np.asarray(contact['position_m'], dtype=float)
+                    for step in range(1, math.ceil(selected_gap / JAKA_PROBE_GAP_STEP_M - 1e-9)):
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
+                        smaller_gap = step * JAKA_PROBE_GAP_STEP_M
+                        lower = nominal + (0., 0., smaller_gap)
+                        if tabletop_check is not None and lower[2] - tabletop_check.tabletop < TABLE_CLEARANCE_M:
+                            continue
+                        try:
+                            result = plan_stroke(approach, approached, position, q, lower)
+                        except RuntimeError:
+                            continue
+                        selected_gap = smaller_gap
+                        break
+                gaps[index] = selected_gap
+                targets[index, 2] = contact['position_m'][2] + selected_gap
+                state, local_stages, local_waypoints = result
                 stages.extend(local_stages)
                 self.cartesian_targets.update(local_waypoints)
-                probe_orientations.append(np.asarray(q).tolist())
+                chosen_probe_angles.append(np.asarray(q).tolist())
                 failure = None
                 break
             if failure is not None:
@@ -760,15 +996,18 @@ class WeldingRunner(Node):
                 raise RuntimeError(f'CAD probing {point_id} {motion} failed: {failure}') from failure
         self.report.setdefault('probing', []).append({
             'seam': edge.id, 'points': contacts,
-            'mode': 'standoff' if target_motion == 'standoff' else 'nominal_contact',
-            'vertical_clearance_m': vertical_clearance,
-            'standoff_m': standoff,
+            'mode': 'standoff',
+            'vertical_clearance_m': 0.,
+            'standoff_m': PROBE_STANDOFF_M - (JAKA_PROBE_LOWERING_M if profile.real else 0.),
+            'gap_resolution_m': JAKA_PROBE_GAP_STEP_M if profile.real else None,
+            'point_standoffs_m': gaps.tolist(),
             'tcp_targets_xyz_m': targets.tolist(),
-            'orientations_xyzw': probe_orientations,
+            'orientations_xyzw': chosen_probe_angles,
         })
         return state, stages
 
-    def plan_weld_from_start(self, state, seed, edge, points, waypoints, orientation, approach_positions):
+    def plan_weld_from_start(self, state, seed, edge, points, waypoints, orientation, approach_positions,
+                             *, wrap_goal=False):
         """Search a collision-free welding branch before committing to a joint approach."""
         weld_start = self.inverse_kinematics(seed, points[0], orientation)
         weld_waypoints = waypoints[1:]
@@ -783,15 +1022,33 @@ class WeldingRunner(Node):
             try:
                 retreat = self.cartesian(weld_start, [pose_message(position, orientation)], retime=False)
                 target = self.end_state(weld_start, retreat).joint_state
-                approach = self.joint_motion(state, dict(zip(target.name, target.position)))
-                approached = self.end_state(state, approach)
-                descent = self.cartesian(approached, waypoints[:1])
-                reached = self.end_state(approached, descent)
-                weld = self.cartesian(reached, weld_waypoints, level_z=level_z)
-                return approach, descent, weld, reached, weld_waypoints
+                goal = dict(zip(target.name, target.position))
+                goals = [goal]
+                if wrap_goal:
+                    nearest_goal = goal.copy()
+                    current = dict(zip(state.joint_state.name, state.joint_state.position))
+                    for joint in ('joint_1', 'joint_5', 'joint_6'):
+                        equivalents = (goal[joint] + turns * math.tau for turns in (0, -1, 1))
+                        nearest_goal[joint] = min((angle for angle in equivalents if -6.28 <= angle <= 6.28),
+                                                  key=lambda angle: abs(angle - current[joint]))
+                    if nearest_goal != goal:
+                        goals.insert(0, nearest_goal)
+                for candidate in goals:
+                    try:
+                        approach = self.joint_motion(state, candidate)
+                        approached = self.end_state(state, approach)
+                        descent = self.cartesian(approached, waypoints[:1])
+                        reached = self.end_state(approached, descent)
+                        weld = self.cartesian(reached, weld_waypoints, level_z=level_z)
+                        return approach, descent, weld, reached, weld_waypoints
+                    except RuntimeError:
+                        if time.monotonic() >= self.orientation_deadline:
+                            raise
             except RuntimeError:
                 if time.monotonic() >= self.orientation_deadline:
                     raise
+        if self.profile.real and (getattr(edge, 'radial_offset_center', None) is not None or ':section_' in edge.id):
+            raise RuntimeError('No collision-free staged descent to the seam')
         # A blocked straight descent may still admit a collision-free joint
         # approach. The welding pass still starts at the same TCP waypoint.
         target = weld_start.joint_state
@@ -801,7 +1058,9 @@ class WeldingRunner(Node):
         self.report.setdefault('joint_approach_fallbacks', []).append(edge.id)
         return approach, None, weld, reached, weld_waypoints
 
-    def plan_fixed(self, paths):
+    def plan_fixed(self, paths, *, steered_front=False, offset=None):
+        if offset is None:
+            offset = getattr(self.args, 'offset', math.inf)
         start = deepcopy(self.optimization_start) if getattr(self,'optimization_start',None) is not None else self.fresh_state()
         if self.return_pose is None:
             positions = dict(zip(start.joint_state.name, start.joint_state.position))
@@ -810,8 +1069,9 @@ class WeldingRunner(Node):
         state = deepcopy(start)
         stages = []
         for path_index, (edge, seam, points, route_orientation) in enumerate(paths):
+            continuous_front = profile_of(self).real and edge.id == 'seam_tee_base_front'
             close_ring = (getattr(edge, 'radial_offset_center', None) is not None
-                          and getattr(self.args, 'offset', math.inf) <= CLOSE_WELD_OFFSET_M)
+                          and offset <= CLOSE_WELD_OFFSET_M)
             pose_sequence = np.asarray(route_orientation)
             orientation = pose_sequence[0] if pose_sequence.ndim == 2 else pose_sequence
             end_orientation = pose_sequence[-1] if pose_sequence.ndim == 2 else pose_sequence
@@ -826,7 +1086,9 @@ class WeldingRunner(Node):
             waypoints = [pose_message(point, q) for point, q in zip(points, orientations)]
             lift_after_weld = profile_of(self).real or getattr(self, 'lift_after_weld', False)
             final_lift = lift_after_weld and path_index == len(paths)-1
-            if not final_lift:
+            sectional = ':section_' in edge.id
+            separate_retract = not final_lift and sectional
+            if not final_lift and not separate_retract:
                 waypoints.append(pose_message(points[-1] + self.args.clearance * edge.outward, end_orientation))
             # A reachable start pose can have several IK branches. Search for
             # one that supports the entire contour before moving the robot.
@@ -840,12 +1102,18 @@ class WeldingRunner(Node):
                     seeds.append(seed)
             last_error = None
             split_descent = lift_after_weld
+            axial_ring = profile_of(self).real and getattr(edge, 'radial_offset_center', None) is not None
             approaches = [('surface_normal', pre)]
             if split_descent:
-                # With a tilted torch, sliding in along its own axis can keep
-                # the nozzle clear where a straight vertical descent cannot.
-                axial_pre = points[0] - self.args.clearance * rotation(orientation)[:, 2]
-                if np.linalg.norm(axial_pre-pre) > 1e-4:
+                retreat_axis = -rotation(orientation)[:, 2]
+                axial_pre = points[0] + self.args.clearance * retreat_axis
+                if axial_ring:
+                    if retreat_axis[2] <= 0:
+                        raise RuntimeError('TCP approach axis has no upward component')
+                    heights = sorted({.25, .15, self.args.clearance}, reverse=True)
+                    approaches = [('tool_axis', points[0] + (height / retreat_axis[2]) * retreat_axis)
+                                  for height in heights if height >= self.args.clearance]
+                elif np.linalg.norm(axial_pre-pre) > 1e-4:
                     approaches.append(('tool_axis', axial_pre))
             anchored = (split_descent and getattr(edge, 'kind', None) == 'weld'
                         and not getattr(edge, 'level_tcp', False)
@@ -853,6 +1121,9 @@ class WeldingRunner(Node):
             approach_seeds = seeds[:2] if getattr(self, 'orientation_deadline', None) is not None else seeds
             variants = [(seed, name, position) for seed in approach_seeds for name, position in approaches]
             if anchored:
+                if sectional:
+                    high_pre = points[0] + (0., 0., max(.10, self.args.clearance))
+                    variants[:0] = [(seed, 'overhead', high_pre) for seed in approach_seeds]
                 if self.profile.real:
                     # Sample wrist configurations apart from the measured JAKA posture.
                     wrist_turns = (-math.pi / 2, math.pi / 2)
@@ -866,13 +1137,32 @@ class WeldingRunner(Node):
                 vertical_pre = points[0] + (0., 0., self.args.clearance)
                 retreat_positions = [vertical_pre] + [position for _, position in approaches
                                                      if not np.allclose(position, vertical_pre)]
-                if close_ring:
+                if axial_ring:
+                    retreat_positions = [position for _, position in approaches]
+                elif sectional:
+                    retreat_positions = [high_pre, *retreat_positions]
+                elif close_ring:
                     # Give the arm room to change elbow posture above a close circular joint.
                     overhead = [points[0] + (0., 0., height) for height in (.15, .25)
                                 if height > self.args.clearance]
                     retreat_positions = overhead + retreat_positions
                 anchored_variants = [(seed, 'seam_first', retreat_positions) for seed in seeds]
-                variants = anchored_variants if getattr(self, 'anchor_only', False) else anchored_variants + variants
+                if sectional:
+                    variants += anchored_variants
+                else:
+                    variants = anchored_variants if getattr(self, 'anchor_only', False) else anchored_variants + variants
+            if steered_front:
+                above = points[0] + (0., 0., max(.06, self.args.clearance))
+                retreat_positions = [above, vertical_pre, high_pre, axial_pre]
+                seeds = [*seeds, deepcopy(start)]
+                for source in (state, start):
+                    for turn in (-math.pi / 2, math.pi / 2, math.pi):
+                        seed = deepcopy(source)
+                        index = seed.joint_state.name.index('joint_6')
+                        angle = seed.joint_state.position[index] + turn
+                        seed.joint_state.position[index] = math.atan2(math.sin(angle), math.cos(angle))
+                        seeds.append(seed)
+                variants = [(seed, 'seam_first', retreat_positions) for seed in seeds] + variants[:len(approaches)]
             descent = None
             for attempt, (seed, approach_kind, pre_position) in enumerate(variants, 1):
                 if getattr(self,'orientation_deadline',None) is not None and time.monotonic()>=self.orientation_deadline:
@@ -882,7 +1172,8 @@ class WeldingRunner(Node):
                     if approach_kind == 'seam_first':
                         stage = 'seam_first'
                         approach, descent, weld, weld_start, weld_waypoints = self.plan_weld_from_start(
-                            state, seed, edge, points, waypoints, orientation, pre_position)
+                            state, seed, edge, points, waypoints, orientation, pre_position,
+                            wrap_goal=steered_front or continuous_front)
                         break
                     approach = self.approach(state, pre_position, orientation, seed)
                     approached = self.end_state(state, approach)
@@ -916,6 +1207,9 @@ class WeldingRunner(Node):
             else:
                 raise RuntimeError(f"No complete approach and contour found: {last_error}")
             stages.append((f"{edge.id}:approach", approach))
+            if steered_front:
+                target = approach.joint_trajectory
+                self.joint_targets[f"{edge.id}:approach"] = dict(zip(target.joint_names, target.points[-1].positions))
             if descent is not None:
                 descent_name = f"{edge.id}:descent"
                 self.cartesian_targets[descent_name] = waypoints[:1]
@@ -927,21 +1221,44 @@ class WeldingRunner(Node):
             self.cartesian_targets[stage_name] = weld_waypoints
             stages.append((stage_name, weld))
             state = self.end_state(weld_start, weld)
+            if separate_retract:
+                name = f'{edge.id}:retract'
+                offsets = [-self.args.clearance * rotation(end_orientation)[:, 2], self.args.clearance * edge.outward]
+                if steered_front:
+                    offsets.insert(0, np.array([0., 0., max(.06, self.args.clearance)]))
+                for offset in offsets:
+                    target = [pose_message(points[-1] + offset, end_orientation)]
+                    try:
+                        retract = self.cartesian(state, target)
+                    except RuntimeError as error:
+                        last_error = error
+                        continue
+                    self.cartesian_targets[name] = target
+                    stages.append((name, retract))
+                    state = self.end_state(state, retract)
+                    break
+                else:
+                    self.report.setdefault('stage_errors', []).append(
+                        dict(stage='retract', seam=edge.id, error=str(last_error)))
+                    raise RuntimeError(f'No collision-free retract from {edge.id}: {last_error}')
         if lift_after_weld:
             # End above the last welding point, with unchanged TCP orientation.
             # This stage must be reachable before any job motion is allowed.
-            self.get_logger().info("Planning vertical lift of 0.25 m after welding")
+            real = profile_of(self).real
+            lift_height = JAKA_LIFT_HEIGHT_M if real else .25
+            lift_speed = {"tcp_speed": JAKA_LIFT_SPEED_M_S} if real else {}
+            self.get_logger().info(f"Planning vertical lift of {lift_height:.2f} m after welding")
             target = points[-1].copy()
-            target[2] += 0.25
+            target[2] += lift_height
             lift_waypoints = [pose_message(target, end_orientation)]
             try:
-                finish = self.cartesian(state, lift_waypoints)
+                finish = self.cartesian(state, lift_waypoints, **lift_speed)
             except RuntimeError as error:
                 self.report.setdefault('stage_errors', []).append(dict(stage='lift', error=str(error)))
                 raise RuntimeError(f'Completion lift failed: {error}') from error
             self.cartesian_targets["workpiece:lift"] = lift_waypoints
             stages.append(("workpiece:lift", finish))
-            self.report["completion"] = {"mode": "vertical_lift", "height_m": 0.25,
+            self.report["completion"] = {"mode": "vertical_lift", "height_m": lift_height,
                                          "target_xyz": target.tolist(),
                                          "orientation_xyzw": end_orientation.tolist()}
             state = self.end_state(state, finish)
@@ -1131,16 +1448,21 @@ def arguments():
     parser.add_argument('--tilt',type=float,default=0.,help='TCP inclination from the surface normal, degrees')
     parser.add_argument('--tilt-direction',type=float,default=0.,help='Inclination direction in the nominal tool XY plane, degrees')
     parser.add_argument('--max-tilt',type=float,default=60.,help='Maximum inclination during automatic search, degrees')
-    parser.add_argument('--orientation-timeout',type=float,default=120.,help='Approximate automatic planning budget, seconds')
+    parser.add_argument('--orientation-timeout', type=float,
+                        help='Approximate planning budget in seconds (5-300); 0 tests all candidates if needed. '
+                             'Default: 0 for the automatic front tee seam, 120 otherwise.')
     parser.add_argument("--speed", type=float, default=0.02, help="Maximum pass speed, m/s")
     parser.add_argument("--scaling", type=float, default=0.05, help="Joint velocity/acceleration factor")
     parser.add_argument("--mode", choices=["preview", "plan", "execute"], default="preview")
     parser.add_argument("--native-ur10", action="store_true",
                         help="Plan directly in the UR10 model for diagnostics")
     probing = parser.add_mutually_exclusive_group()
-    probing.add_argument("--probe", action="store_true", help="Include nominal CAD contact probing")
+    probe_help = (f"Probe both CAD planes at a vertical offset of {PROBE_STANDOFF_M * 1000:g} mm "
+                  f"in Isaac or {(PROBE_STANDOFF_M - JAKA_PROBE_LOWERING_M) * 1000:g} mm for JAKA "
+                  f"({NEAR_PROBE_STANDOFF_M * 1000:g} mm nearest the base)")
+    probing.add_argument("--probe", action="store_true", help=probe_help)
     probing.add_argument("--probe-standoff", action="store_true",
-                         help="Probe both CAD planes at a fixed 8 mm normal standoff, plus the robot-specific vertical clearance")
+                         help=probe_help)
     parser.add_argument("--once", action="store_true", help="Exit after publishing preview")
     parser.add_argument("--output", default="diagnostics/welding", help="Directory for JSON reports")
     parser.add_argument('--scan-report')
@@ -1152,9 +1474,13 @@ def arguments():
         parser.error('--scan-report requires --scan-calibration')
     if args.use_scene_workpiece and args.scan_report:
         parser.error('Choose current scene geometry or scan receipt, not both')
+    if args.orientation_timeout is None:
+        args.orientation_timeout = 0. if (
+            args.orientation_mode == 'auto' and args.face == 'seam_tee_base_front') else 120.
     if (not all(math.isfinite(v) for v in (args.tilt,args.tilt_direction,args.max_tilt,args.orientation_timeout))
-            or not 0<=args.tilt<=args.max_tilt<=60 or not 5<=args.orientation_timeout<=300):
-        parser.error('Require 0<=tilt<=max-tilt<=60 degrees and orientation-timeout in 5..300 seconds')
+            or not 0<=args.tilt<=args.max_tilt<=60
+            or (args.orientation_timeout != 0 and not 5 <= args.orientation_timeout <= 300)):
+        parser.error('Require 0<=tilt<=max-tilt<=60 degrees and orientation-timeout 0 or 5..300 seconds')
     finite = [args.begin, args.end, args.offset, args.clearance, args.step, args.roll, args.speed, args.scaling]
     if (not all(math.isfinite(v) for v in finite) or not 0 <= args.begin < args.end <= 1
             or not 0 < args.offset <= 0.5 or not 0 < args.clearance <= 0.5

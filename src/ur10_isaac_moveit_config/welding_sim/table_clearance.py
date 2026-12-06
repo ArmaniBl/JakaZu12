@@ -9,7 +9,8 @@ from ament_index_python.packages import get_package_share_directory
 
 from .geometry import rotation
 
-TABLE_CLEARANCE_M = .010
+# Reject poses below the tabletop plane without adding a safety margin to its height.
+TABLE_CLEARANCE_M = 0.
 JOINT_SAMPLE_RAD = .025
 
 
@@ -84,6 +85,9 @@ class TableClearance:
                 vertices.append(_vertices(collision.find('geometry')) @ r.T + p)
             if (not vertices and number is not None) or not all(np.isfinite(v).all() for v in vertices):
                 raise ValueError(f'No valid collision geometry for {name}')
+            if name == profile.tip:
+                # The nozzle reference counts even if the TCP link has no mesh.
+                vertices.append(np.zeros((1, 3)))
             if vertices:
                 self.shapes[name] = np.ascontiguousarray(np.concatenate(vertices).T)
         if floor.header.frame_id != profile.frame or len(floor.primitives) != 1 or len(floor.primitive_poses) != 1:

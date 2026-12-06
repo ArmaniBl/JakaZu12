@@ -1,0 +1,6 @@
+{
+    "exposure_us":  100000,
+    "reason":  "T11-O4 scanner-to-table visual calibration",
+    "preview_stereo_refinement":  true,
+    "gain_db":  12
+}

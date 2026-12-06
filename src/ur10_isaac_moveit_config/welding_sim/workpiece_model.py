@@ -14,6 +14,11 @@ from .table_limits import default_workpiece_base
 PREVIEW_TYPE='scanner_preview_unregistered'
 SEAM_PREFIX='jaka-weld-seams/v1:'
 CATALOG_PREFIX = 'cad:'
+TEE_FRONT_SEGMENTS = {
+    'seam_tee_base_front_left', 'seam_tee_base_front_right', 'seam_gusset_base_left',
+    'seam_gusset_base_right', 'seam_gusset_base_toe',
+}
+
 WORKPIECE_CATALOG = (
     ('02-tee-gusset', 'Тавровая деталь с косынкой', '200 × 120 × 60 мм'),
     ('04-pipe-plate', 'Труба на пластине', '200 × 120 × 50 мм'),
@@ -53,6 +58,14 @@ def apply_model_seams(obj, geometry, center, orientation):
         raise ValueError('Weld paths do not belong to this collision mesh')
     seams=metadata['seams']
     if not isinstance(seams,list) or not 1<=len(seams)<=32:raise ValueError('Invalid weld path catalog')
+    if TEE_FRONT_SEGMENTS <= {seam['id'] for seam in seams}:
+        model = load_catalog_model('02-tee-gusset')
+        if metadata['mesh_signature'] == mesh_signature(np.asarray(model['vertices_mm']) * .001, model['triangles']):
+            front = next(seam for seam in model['seams'] if seam['id'] == 'seam_tee_base_front')
+            first = next(i for i, seam in enumerate(seams) if seam['id'] in TEE_FRONT_SEGMENTS)
+            seams = [seam for seam in seams if seam['id'] not in TEE_FRONT_SEGMENTS]
+            seams.insert(first, front)
+
     transform=rotation(orientation);selected=[]
     for seam in seams:
         name=seam['id'];points=np.asarray(seam['vertices_mm'],dtype=float)*.001
@@ -74,10 +87,20 @@ def apply_model_seams(obj, geometry, center, orientation):
                     or np.any(np.linalg.norm(points-radial_center, axis=1) < .001)):
                 raise ValueError('Invalid center of radial weld offset')
             radial_center = transform @ radial_center + center
+        segment_normals = None
+        if 'segment_normals' in seam:
+            segment_normals = np.asarray(seam['segment_normals'], dtype=float)
+            if (radial_center is not None or segment_normals.shape != (len(points)-1, 3)
+                    or not np.isfinite(segment_normals).all()
+                    or not np.allclose(np.linalg.norm(segment_normals, axis=1), 1.0)
+                    or np.any(np.abs(np.sum(segment_normals * np.diff(points, axis=0), axis=1)) > 1e-6)
+                    or np.any(segment_normals @ normal <= 0.)):
+                raise ValueError('Invalid segment normals for weld path')
+            segment_normals = segment_normals @ transform.T
         geometry.contours[name]=FaceContour(name,points@transform.T+center,
             transform@normal,str(seam.get('label',name)),kind='weld',
             level_tcp=name == 'seam_center' and np.allclose(normal, [0., 0., 1.]),
-            radial_offset_center=radial_center)
+            radial_offset_center=radial_center, segment_normals=segment_normals)
         selected.append(name)
     geometry.selectable_seams=tuple(selected)
     return geometry

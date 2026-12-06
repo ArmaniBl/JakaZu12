@@ -42,7 +42,7 @@ class Settings:
     tilt: float = 0.0
     tilt_direction: float = 0.0
     max_tilt: float = 60.0
-    orientation_timeout: float = 120.0
+    orientation_timeout: float | None = None
 
     @classmethod
     def parse(cls, data):
@@ -55,6 +55,8 @@ class Settings:
         defaults.update(data)
         for name in ("begin", "end", "offset", "clearance", "step", "speed", "scaling", "roll",
                      'tilt','tilt_direction','max_tilt','orientation_timeout'):
+            if name == 'orientation_timeout' and defaults[name] is None:
+                continue
             if isinstance(defaults[name], bool):
                 raise ValueError(f"Некорректное число: {name}")
             try:
@@ -65,8 +67,8 @@ class Settings:
                 raise ValueError(f"Некорректное число: {name}")
         result = cls(**defaults)
         if (result.orientation_mode not in ('auto','fixed') or not 0<=result.tilt<=result.max_tilt<=60
-                or not 5<=result.orientation_timeout<=300):
-            raise ValueError('Наклон: 0 ≤ заданный ≤ максимальный ≤ 60°; время подбора: 5–300 с')
+                or (result.orientation_timeout not in (None, 0) and not 5 <= result.orientation_timeout <= 300)):
+            raise ValueError('Наклон: 0 ≤ заданный ≤ максимальный ≤ 60°; время подбора: 0 или 5–300 с')
         if not isinstance(result.object, str) or not 1 <= len(result.object) <= 128:
             raise ValueError("Укажите ID объекта")
         if result.object == 'floor':
@@ -94,7 +96,9 @@ class Settings:
         args += ["--face", self.face] if self.selection == "face" else ["--edge", self.edge]
         for name in ("begin", "end", "offset", "clearance", "step", "speed", "scaling", "roll",
                      'orientation_mode','tilt','tilt_direction','max_tilt','orientation_timeout'):
-            args.extend(["--"+name.replace('_','-'), str(getattr(self, name))])
+            value = getattr(self, name)
+            if value is not None:
+                args.extend(["--"+name.replace('_','-'), str(value)])
         return args
 
 
@@ -287,6 +291,7 @@ class Controller:
                 job["result"] = report.get("status") if report else None
                 job["error"] = report.get("error") if report else None
                 job['chosen_orientation'] = report.get('chosen_orientation') if report else None
+                job['orientation_search'] = report.get('orientation_search') if report else None
                 job["state"] = ("cancelled" if job.get("stopping") and (not report or report.get("status") == "interrupted")
                                 else "succeeded" if code == 0 and report and report.get("status") in ("preview", "planned", "executed")
                                 else "failed")

@@ -20,6 +20,12 @@ if ! ros2 pkg prefix jaka_planner >/dev/null 2>&1; then
   exit 1
 fi
 
+# Exclude the preview process while pruning archives from previous runs.
+if ! flock -n "/tmp/jaka-scan-preview-${UID}-${ROS_DOMAIN_ID:-0}.lock" \
+  python3 "$workspace_dir/src/ur10_isaac_moveit_config/scripts/cleanup_scanner.py" "$workspace_dir"; then
+  echo 'Scanner cleanup skipped or incomplete. Check the preview process and archive directory.' >&2
+fi
+
 exec python3 "$workspace_dir/log_run.py" real -- \
   ros2 launch jaka_zu12_moveit_config real_robot.launch.py \
   ip:="$robot_ip" \

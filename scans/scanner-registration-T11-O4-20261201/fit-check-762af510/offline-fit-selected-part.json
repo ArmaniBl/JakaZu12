@@ -1,0 +1,45 @@
+{
+  "capture_id_prefix": "762af510",
+  "model": "02-tee-gusset.step",
+  "pose": [
+    [
+      0.9999192817191093,
+      0.012705512439132437,
+      0.0,
+      -0.0020446364215142435
+    ],
+    [
+      -0.01270551243913243,
+      0.9999192817191092,
+      0.0,
+      -0.7389496827408021
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      0.01
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "quality": {
+    "rmse_m": 0.0010594630426460196,
+    "p95_m": 0.0016200694256593505,
+    "model_coverage": 0.2541142798732495,
+    "elevated_model_coverage": 0.15433287482806052,
+    "scan_coverage": 1.0,
+    "elevated_scan_coverage": 1.0,
+    "point_count": 1668,
+    "iterations": 2,
+    "partial_surface": true,
+    "preliminary": true,
+    "execution_ready": false,
+    "scope": "visible surfaces of an upright part",
+    "side_view": true
+  }
+}

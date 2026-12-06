@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 
-JAKA_TABLE_TOP_M = .005
+JAKA_TABLE_TOP_M = .010
 
 
 DEFAULT_WORKPIECE_CELL = 'S8'

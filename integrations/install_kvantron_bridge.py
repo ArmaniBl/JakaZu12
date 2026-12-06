@@ -66,6 +66,15 @@ if 'from scanner_atomic import replace_when_available' not in hardware_text:
         'from contextlib import ExitStack\nfrom scanner_atomic import replace_when_available, read_text_when_available\n',1)
 hardware_text=hardware_text.replace("temporary.replace(directory/'ready')","replace_when_available(temporary,directory/'ready')")
 hardware_text=hardware_text.replace("(directory/'command').read_text()","read_text_when_available(directory/'command')")
+gain_hook = """                gain = os.environ.get('SPECTRUM_CAPTURE_GAIN')
+                if gain is not None:
+                    self.change(nodes, 'Gain', float(gain))
+"""
+gain_marker = '                self.change(nodes, name, exposure)\n'
+if gain_hook not in hardware_text:
+    if hardware_text.count(gain_marker) != 1:
+        raise SystemExit('Unsupported Windows camera gain configuration')
+    hardware_text = hardware_text.replace(gain_marker, gain_marker + gain_hook)
 hardware.write_text(hardware_text,encoding='utf-8')
 capture_text=capture.read_text(encoding='utf-8')
 exposure_import='from scanner_atomic import capture_exposure\n'
@@ -76,6 +85,17 @@ if exposure_hook not in capture_text:
     marker='def capture(args):\n'
     if capture_text.count(marker)!=1:raise SystemExit('Unsupported capture entry point')
     capture_text=capture_text.replace(marker,marker+exposure_hook)
+gain_settings_hook = """    settings_path = ROOT.parent / 'runtime/scanner/capture-settings.json'
+    if settings_path.is_file():
+        settings = json.loads(settings_path.read_text(encoding='utf-8'))
+        if 'gain_db' in settings:
+            env['SPECTRUM_CAPTURE_GAIN'] = str(float(settings['gain_db']))
+"""
+capture_env_marker = "    env=dict(os.environ,SPECTRUM_CAPTURE_FRAMES='1')\n"
+if gain_settings_hook not in capture_text:
+    if capture_text.count(capture_env_marker) != 1:
+        raise SystemExit('Unsupported structured-light capture environment')
+    capture_text = capture_text.replace(capture_env_marker, capture_env_marker + gain_settings_hook)
 capture.write_text(capture_text,encoding='utf-8')
 reconstruct=capture.with_name('dense_reconstruct.py')
 reconstruct_text=reconstruct.read_text(encoding='utf-8')

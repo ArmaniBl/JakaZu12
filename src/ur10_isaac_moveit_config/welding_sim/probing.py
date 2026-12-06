@@ -1,6 +1,8 @@
 """Nominal CAD contacts for previewing a two-sided seam probe."""
 import numpy as np
 
+PROBE_DISTANCE_FROM_SEAM_M = .007
+
 
 def probe_contacts(geometry, selected, seam):
     """Return two ordered A/B pairs, or none if either surface is ambiguous."""
@@ -32,7 +34,7 @@ def probe_contacts(geometry, selected, seam):
         axes = np.column_stack((np.cross(across, up), across))
         pair = []
         for sign, side in ((-1, 'A'), (1, 'B')):
-            offset = origin + sign * .005 * across
+            offset = origin + sign * PROBE_DISTANCE_FROM_SEAM_M * across
             hits = []
             for name, face in planes:
                 loops = face.loops if face.loops is not None else [face.vertices]

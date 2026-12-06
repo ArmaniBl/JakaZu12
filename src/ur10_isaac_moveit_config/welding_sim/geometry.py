@@ -111,6 +111,7 @@ class FaceContour:
     level_tcp: bool = False
     radial_offset_center: np.ndarray | None = None
     extra_vertical_clearance_m: float = 0.
+    segment_normals: np.ndarray | None = None
 
     @property
     def length(self):
@@ -130,10 +131,23 @@ class FaceContour:
         distances = [distance for i, distance in enumerate(distances)
                      if i == 0 or distance-distances[i-1] > 1e-10]
         points = []
+        offsets = []
+        if self.segment_normals is not None:
+            normals = self.segment_normals
+            corners = normals[:-1] + normals[1:]
+            corners /= np.linalg.norm(corners, axis=1, keepdims=True)
+            corners = np.vstack((normals[0], corners, normals[-1]))
         for distance in distances:
             segment = min(int(np.searchsorted(cumulative, distance, side="right"))-1, len(lengths)-1)
             fraction = (distance-cumulative[segment]) / lengths[segment]
             points.append(self.vertices[segment] + fraction*(self.vertices[segment+1]-self.vertices[segment]))
+            if self.segment_normals is not None:
+                width = min(offset, lengths[segment] / 2.)
+                position = distance - cumulative[segment]
+                start = max(0., 1. - position / width)
+                end = max(0., 1. - (lengths[segment] - position) / width)
+                direction = (1. - start - end) * normals[segment] + start * corners[segment] + end * corners[segment+1]
+                offsets.append(direction / np.linalg.norm(direction))
         seam = np.array(points)
         x_axis = (self.vertices[1]-self.vertices[0])/lengths[0]
         z_axis = -self.outward
@@ -141,16 +155,21 @@ class FaceContour:
         x_axis = x_axis*math.cos(roll) + y_axis*math.sin(roll)
         orientation = quaternion(np.column_stack((x_axis, np.cross(z_axis, x_axis), z_axis)))
         tool_path = seam + offset*self.outward
+        if self.segment_normals is not None:
+            tool_path = seam + offset * np.asarray(offsets)
         if self.radial_offset_center is not None:
-            radial = seam - self.radial_offset_center
-            radial /= np.linalg.norm(radial, axis=1, keepdims=True)
-            # At a pipe-to-plate joint, stand off from the wall and the plate.
-            tool_path = seam + offset / math.sqrt(2.) * (self.outward + radial)
+            tool_path = self.radial_tool_path(seam, offset)
         if self.level_tcp:
             # Use the lowest common Z that preserves the requested clearance
             # at every point along the modeled seam.
             tool_path[:, 2] = tool_path[:, 2].max()
         return seam, tool_path, orientation
+
+    def radial_tool_path(self, seam, offset):
+        # At a pipe-to-plate joint, stand off from the wall and the plate.
+        radial = seam - self.radial_offset_center
+        radial /= np.linalg.norm(radial, axis=1, keepdims=True)
+        return seam + offset / math.sqrt(2.) * (self.outward + radial)
 
 
 def face_contour(edges, face):

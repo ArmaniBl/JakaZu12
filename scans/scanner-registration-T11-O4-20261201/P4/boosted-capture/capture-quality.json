@@ -1,0 +1,38 @@
+{
+  "address": "P4",
+  "stereo_pairs": 9503,
+  "preview_points": 9503,
+  "registration": "pending",
+  "preview_model_signature": "table-preview:c03819f69590ceb4f07fe44f925a17ab1519fc3e4ffef75691443cb7a3114225",
+  "preview_basis": "previous stereo model",
+  "motion": [
+    {
+      "camera": 0,
+      "shift_px": [
+        0.01936901836711513,
+        0.01175409339828093
+      ],
+      "response": 0.9100814272413431
+    },
+    {
+      "camera": 1,
+      "shift_px": [
+        -0.006864190208261789,
+        -0.022462040919208448
+      ],
+      "response": 0.8509511990753826
+    }
+  ],
+  "bounds_p02_p98_m": [
+    [
+      -0.2604677740250668,
+      -0.8636208130939909,
+      0.007733048360391695
+    ],
+    [
+      0.1455468691656122,
+      -0.5895529056153682,
+      0.01404482337160989
+    ]
+  ]
+}

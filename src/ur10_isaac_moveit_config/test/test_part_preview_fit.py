@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
-from welding_sim.part_preview_fit import fit_preview, mesh_arrays, sample_supported_surface, top_surface
+from welding_sim.part_preview_fit import fit_preview, mesh_arrays, sample_supported_surface, top_surface, workpiece_points
 from welding_sim.workpiece_model import preview_object,PREVIEW_TYPE
 
 MODEL=Path(__file__).resolve().parent/'fixtures/slotted-88x40x5.json'
@@ -62,8 +62,53 @@ class PartPreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit_preview(measured,self.model['vertices_mm'],self.model['triangles'])
 
+    def test_wave_outline_fits_three_edges_and_discards_table_points(self):
+        model = json.loads((CATALOG / '05-wave-butt.json').read_text())
+        x = np.linspace(-.10, .10, 125)
+        y = np.linspace(-.051, .051, 75)
+        edges = np.concatenate([
+            np.column_stack((x, np.full_like(x, side))) for side in (-.06, .06)
+        ] + [np.column_stack((np.full_like(y, -.10), y))])
+        rotation = Rotation.from_euler('z', 11., degrees=True).as_matrix()
+        translation = np.array([-.023, -.784, .010])
+        surface = np.column_stack((edges, np.full(len(edges), .006))) @ rotation.T + translation
+        tx, ty = np.meshgrid(np.linspace(-.3, .15, 70), np.linspace(-1., -.6, 70))
+        tabletop = np.column_stack((tx.ravel(), ty.ravel(), np.full(tx.size, .010)))
+        noise = np.array([[-.24, -.82, .016], [.074, -.66, .016]])
+        cloud = np.concatenate((tabletop, noise, surface))
+        reference = np.eye(4)
+        reference[:3, 3] = [-.285, -.690, .010]
+
+        np.testing.assert_array_equal(workpiece_points(cloud, .010), surface)
+        transform, quality = fit_preview(cloud, model['vertices_mm'], model['triangles'],
+                                         reference, table_top=.010, wave_outline=True)
+        np.testing.assert_allclose(transform[:3, 3], translation, atol=.001)
+        np.testing.assert_allclose(transform[:3, :3], rotation, atol=.01)
+        self.assertEqual(quality['outline_sides'], 3)
+        self.assertFalse(quality['execution_ready'])
+        json.dumps(quality)
+
 
 class RaisedPartPreviewTests(unittest.TestCase):
+    def test_pipe_arc_updates_position_when_base_plate_is_occluded(self):
+        model = json.loads((CATALOG / '04-pipe-plate.json').read_text())
+        vertices, faces = mesh_arrays(model['vertices_mm'], model['triangles'])
+        surface = sample_supported_surface(vertices, faces)
+        arc = surface[(surface[:, 2] > .010) & (surface[:, 0] > .004)]
+        reference = np.eye(4)
+        reference[:3, :3] = Rotation.from_euler('z', 8., degrees=True).as_matrix()
+        translation = np.array([-.073, -.742, .010])
+        reference[:3, 3] = translation + [-.15, .02, 0.]
+        scan = arc @ reference[:3, :3].T + translation
+
+        transform, quality = fit_preview(scan, model['vertices_mm'], model['triangles'],
+                                         reference, table_top=translation[2], allow_pipe_view=True)
+
+        np.testing.assert_allclose(transform[:3, 3], translation, atol=.002)
+        np.testing.assert_allclose(transform[:3, :3], reference[:3, :3])
+        self.assertEqual(quality['yaw_source'], 'current_scene')
+        self.assertFalse(quality['execution_ready'])
+
     def test_recovers_moved_cad_from_one_side(self):
         rotation = Rotation.from_euler('z', 19., degrees=True).as_matrix()
         translation = np.array([-.27, -.71, .012])

@@ -111,7 +111,8 @@ launch-параметры передаются после IP и частоты �
 
 При выборе ориентации для реального JAKA планировщик проверяет минимальный
 вертикальный зазор между движущимися звеньями, горелкой и плоскостью столешницы.
-Зазор в 10 мм проверяется по всем этапам с промежуточными выборками до 0,025 рад.
+Траектории с уходом ниже плоскости столешницы отклоняются. Проверка охватывает
+все этапы с промежуточными выборками до 0,025 рад.
 Если ориентация не проходит, поиск продолжается. Для выбранного маршрута
 сохраняются звено, этап и зазор, а после перепланирования перед отправкой этапа
 проверка повторяется. Остальные объекты по-прежнему проверяет MoveIt.
@@ -160,9 +161,10 @@ TCP-порта 10000. В разделе `jaka_feedback` отчёта запис�
 
 ## Physical JAKA completion
 
-For `jaka_real`, successful welding now finishes with a straight 0.25 m lift
+For `jaka_real`, successful welding finishes with a straight 0.50 m lift
 along world +Z from the last welding TCP position, retaining its orientation
 and X/Y position during the lift. No final orientation change is requested.
+The lift uses a dedicated TCP speed limit of 80 mm/s.
 The final normal retract and saved-pose return are replaced by this lift.
 Intermediate seam retracts are unchanged. The complete lift is
 planned with collision checking before execution begins; an unreachable or

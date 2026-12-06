@@ -68,9 +68,12 @@ class AutoWorkpiece:
             if not np.allclose(floor_pose[:3,2],[0.,0.,1.],atol=1e-5):
                 raise ValueError('Automatic preview requires a horizontal table')
             half=np.array(floor.primitives[0].dimensions)/2
+            part = Path(model['part_name']).stem
             transform, quality = fit_preview(points, model['vertices_mm'], model['triangles'], reference,
                                              table_top=floor_pose[2,3]+half[2],
-                                             allow_side_view=Path(model['part_name']).stem == '02-tee-gusset')
+                                             allow_side_view=part == '02-tee-gusset',
+                                             allow_pipe_view=part == '04-pipe-plate',
+                                             wave_outline=part == '05-wave-butt')
             obj=preview_object(model,transform)
             if catalog:
                 obj.type.key = current.type.key

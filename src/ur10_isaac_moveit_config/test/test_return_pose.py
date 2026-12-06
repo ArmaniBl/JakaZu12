@@ -78,7 +78,9 @@ class ReturnPoseTests(unittest.TestCase):
         target=stub.cartesian_targets['workpiece:lift'][0]
         self.assertAlmostEqual(target.position.x,float(last[0]))
         self.assertAlmostEqual(target.position.y,float(last[1]))
-        self.assertAlmostEqual(target.position.z,float(last[2])+.25)
+        self.assertAlmostEqual(target.position.z,float(last[2])+.50)
+        self.assertEqual(stub.report['completion']['height_m'], .50)
+        self.assertEqual(stub.cartesian.call_args.kwargs, {'tcp_speed': .08})
         for actual,expected in zip([target.orientation.x,target.orientation.y,target.orientation.z,target.orientation.w],q):
             self.assertAlmostEqual(actual,float(expected))
         self.assertEqual(len(stub.cartesian.call_args_list[0].args[1]),1)

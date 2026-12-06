@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 from welding_sim.workpiece_model import preview_object,apply_model_seams
 from welding_sim.runner import object_geometry, WeldingRunner, PROBE_SPEED_M_S, PROBE_STANDOFF_M
+from welding_sim.profiles import JAKA
 from welding_sim.web_control import geometry_payload,Settings
 from welding_sim.geometry import rotation
 
@@ -62,11 +63,22 @@ class WaveWorkpieceTests(unittest.TestCase):
         self.assertEqual([p['surface'] for p in contacts[:2]],
                          [p['surface'] for p in contacts[2:]])
         np.testing.assert_allclose([p['position_m'][2] for p in contacts], .006)
+        first, second, third, fourth = (np.asarray(p['position_m']) for p in contacts)
+        np.testing.assert_allclose([np.linalg.norm(second-first), np.linalg.norm(fourth-third)], .014)
 
-    def test_probe_plan_uses_contact_and_retract_in_order(self):
+    def test_jaka_wave_seam_uses_programmed_vertical_offset(self):
+        payload = geometry_payload(object_geometry(self.obj),
+                                   Settings(face='seam_center', offset=.010), profile=JAKA)
+        delta = np.asarray(payload['tool']) - np.asarray(payload['seam'])
+        np.testing.assert_allclose(delta[:, 2], .010)
+
+    def test_probe_plan_uses_standoff_and_retract_in_order(self):
         payload = geometry_payload(object_geometry(self.obj), Settings(face='seam_center'))
+        contacts = payload['probe_contacts']
+        for contact in contacts:
+            contact['position_m'][0] += .8 if contact['station'] == 1 else .4
         calls = []
-        planner = SimpleNamespace(args=SimpleNamespace(clearance=.03), cartesian_targets={}, report={},
+        planner = SimpleNamespace(profile=JAKA, args=SimpleNamespace(clearance=.03), cartesian_targets={}, report={},
                                   approach=lambda *args: object(), end_state=lambda state, _: state)
 
         def cartesian(state, waypoints, *, speed_limit):
@@ -79,9 +91,10 @@ class WaveWorkpieceTests(unittest.TestCase):
         _, stages = WeldingRunner.plan_probe(planner, object(), edge, payload['probe_contacts'],
                                              [0., 0., 0., 1.])
         expected = [f'seam_center:probe:{point}:{motion}' for point in ('1A', '1B', '2A', '2B')
-                    for motion in ('approach', 'contact', 'retract')]
+                    for motion in ('approach', 'standoff', 'retract')]
         self.assertEqual([name for name, _ in stages], expected)
-        np.testing.assert_allclose(calls, [.006, .036] * 4)
+        np.testing.assert_allclose(calls, [.0071, .038, .0061, .038] * 2
+                                   + [.007, .038, .0061, .038] * 2)
 
         planner.args.probe_standoff = True
         planner.args.offset = .02
@@ -89,18 +102,66 @@ class WaveWorkpieceTests(unittest.TestCase):
         _, stages = WeldingRunner.plan_probe(planner, object(), edge, payload['probe_contacts'],
                                              [0., 0., 0., 1.])
         self.assertEqual([name for name, _ in stages],
-                         [name.replace(':contact', ':standoff') for name in expected])
-        np.testing.assert_allclose(calls, [.006 + PROBE_STANDOFF_M, .036 + PROBE_STANDOFF_M] * 4)
-        self.assertAlmostEqual(planner.report['probing'][-1]['standoff_m'], PROBE_STANDOFF_M)
+                         expected)
+        np.testing.assert_allclose(calls, [.0071, .038, .0061, .038] * 2
+                                   + [.007, .038, .0061, .038] * 2)
+        np.testing.assert_allclose(planner.report['probing'][-1]['point_standoffs_m'],
+                                   [.0001, .0001, .0001, .0001])
 
         def blocked(*args, **kwargs):
             raise RuntimeError('Incomplete Cartesian path')
 
         planner.cartesian = blocked
         planner.args.probe_standoff = False
-        with self.assertRaisesRegex(RuntimeError, '1A contact failed'):
+        with self.assertRaisesRegex(RuntimeError, '1A standoff failed'):
             WeldingRunner.plan_probe(planner, object(), edge, payload['probe_contacts'],
                                      [0., 0., 0., 1.])
+
+    def test_jaka_probe_selects_smallest_gap_with_valid_descent_and_retract(self):
+        contact = dict(station=1, side='A', position_m=[0., -.75, .016], normal=[0., 0., 1.])
+        planner = SimpleNamespace(profile=JAKA, args=SimpleNamespace(clearance=.03),
+                                  cartesian_targets={}, report={}, approach=lambda *args: .048,
+                                  end_state=lambda _, trajectory: trajectory)
+
+        def cartesian(state, waypoints, *, speed_limit):
+            height = waypoints[0].position.z
+            if np.isclose(height, .0161):
+                raise RuntimeError('Descent blocked')
+            if np.isclose(state, .0162):
+                raise RuntimeError('Retreat blocked')
+            return height
+
+        planner.cartesian = cartesian
+        edge = SimpleNamespace(id='seam_center')
+        final, stages = WeldingRunner.plan_probe(planner, 0., edge, [contact], [0., 0., 0., 1.])
+        self.assertAlmostEqual(final, .048)
+        self.assertAlmostEqual(stages[1][1], .0163)
+        waypoint = planner.cartesian_targets['seam_center:probe:1A:standoff'][0]
+        self.assertAlmostEqual(waypoint.position.z, .0163)
+        self.assertAlmostEqual(planner.report['probing'][0]['point_standoffs_m'][0], .0003)
+
+    def test_probe_can_tilt_past_ninety_even_with_fixed_weld_orientation(self):
+        payload = geometry_payload(object_geometry(self.obj), Settings(face='seam_center'))
+        from scipy.spatial.transform import Rotation
+        tried = []
+
+        def approach(_state, _position, quat):
+            tried.append(np.asarray(quat))
+            # Accept only an upward-pointing TCP at more than 90 degrees from down.
+            axis = Rotation.from_quat(quat).apply([0., 0., 1.])
+            if not .1 < axis[2] < .9:
+                raise RuntimeError('Pose rejected')
+            return object()
+
+        planner = SimpleNamespace(args=SimpleNamespace(clearance=.05, orientation_mode='fixed', max_tilt=0.),
+                                  cartesian_targets={}, report={}, approach=approach,
+                                  end_state=lambda state, _: state, cartesian=lambda *args, **kwargs: object())
+        _, stages = WeldingRunner.plan_probe(planner, object(), SimpleNamespace(id='seam_center'),
+                                             payload['probe_contacts'], np.array([0., 0., 0., 1.]))
+        self.assertEqual(len(stages), 12)
+        self.assertGreater(len(tried), 4)
+        targets = np.asarray(planner.report['probing'][0]['tcp_targets_xyz_m'])
+        np.testing.assert_allclose(targets[:, 2], .008)
 
     def test_tilted_wave_seam_levels_tcp_without_reducing_clearance(self):
         # Simulate residual pitch from registration of the nominally flat plate.
@@ -117,7 +178,7 @@ class WaveWorkpieceTests(unittest.TestCase):
 
         contacts = payload['probe_contacts']
         self.assertEqual(len(contacts), 4)
-        original_probes = np.array([np.asarray(p['position_m']) + PROBE_STANDOFF_M * np.asarray(p['normal'])
+        original_probes = np.array([np.asarray(p['position_m']) + [0., 0., PROBE_STANDOFF_M]
                                     for p in contacts])
         planner = SimpleNamespace(args=SimpleNamespace(clearance=.03, probe_standoff=True),
                                   cartesian_targets={}, report={}, approach=lambda *args: object(),
@@ -126,7 +187,7 @@ class WaveWorkpieceTests(unittest.TestCase):
         targets = np.asarray(planner.report['probing'][0]['tcp_targets_xyz_m'])
         self.assertGreater(np.ptp(original_probes[:, 2]), .0005)
         np.testing.assert_allclose(targets[:, :2], original_probes[:, :2])
-        np.testing.assert_allclose(targets[:, 2], original_probes[:, 2].max())
+        np.testing.assert_allclose(targets[:, 2], original_probes[:, 2])
         planned_z = [poses[0].position.z for name, poses in planner.cartesian_targets.items()
                      if name.endswith(':standoff')]
         np.testing.assert_allclose(planned_z, targets[:, 2])

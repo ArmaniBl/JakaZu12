@@ -1,0 +1,35 @@
+{
+  "region": [
+    "T11",
+    "P4"
+  ],
+  "frame": "world",
+  "address": "R8",
+  "grid_xy_mm": [
+    -65.0,
+    -740.0
+  ],
+  "rim_xyz_mm": [
+    -61.92274097593754,
+    -741.5534843185518,
+    54.34581271239376
+  ],
+  "rim_centers_half_res_px": [
+    [
+      693.05,
+      643.98
+    ],
+    [
+      577.24,
+      380.31
+    ]
+  ],
+  "delta_xy_mm": [
+    3.0772590240624567,
+    -1.5534843185517957
+  ],
+  "distance_xy_mm": 3.4471490581580833,
+  "total_cloud_points": 10810,
+  "raised_points_near_rim": 862,
+  "approximate_physical_placement": true
+}

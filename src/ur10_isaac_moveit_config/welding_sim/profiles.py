@@ -41,8 +41,6 @@ class RobotProfile:
 
 ISAAC = RobotProfile()
 JAKA = RobotProfile(name='jaka_real', real=True, model='jaka_zu12', group='jaka_zu12',
-                   # Temporary allowance for the measured RViz-to-table discrepancy.
-                   vertical_clearance_m=.011,
                    tip='welding_tcp', joint_states='/joint_states', publisher='moveit_server',
                    trajectory_action='/jaka_zu12_controller/follow_joint_trajectory',
                    joints=tuple(f'joint_{i}' for i in range(1, 7)),

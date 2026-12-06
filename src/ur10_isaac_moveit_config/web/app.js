@@ -1,6 +1,6 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
-const defaults = {object:'welding_workpiece',selection:'face',face:'z_plus',edge:'x_plus__z_plus',begin:0,end:1,offset:.03,clearance:.05,step:.005,speed:.02,scaling:.05,roll:0,orientation_mode:'auto',tilt:0,tilt_direction:0,max_tilt:45,orientation_timeout:120};
+const defaults = {object:'welding_workpiece',selection:'face',face:'z_plus',edge:'x_plus__z_plus',begin:0,end:1,offset:.03,clearance:.05,step:.005,speed:.02,scaling:.05,roll:0,orientation_mode:'auto',tilt:0,tilt_direction:0,max_tilt:45,orientation_timeout:null};
 const faceNames = {z_plus:'Верхняя грань · Z+',z_minus:'Нижняя грань · Z−',x_plus:'Ближняя грань · X+',x_minus:'Дальняя грань · X−',y_plus:'Боковая грань · Y+',y_minus:'Боковая грань · Y−'};
 const axisName = (s) => s.replace('_plus','+').replace('_minus','−').toUpperCase();
 const faceLabel = (id) => faceNames[id] || `Грань ${id}`;
@@ -60,9 +60,9 @@ function readSettings(){
     speed:Number($('speed').value)/1000,offset:Number($('offset').value)/1000,
     clearance:Number($('clearance').value)/1000,step:Number($('step').value)/1000,
     scaling:Number($('scaling').value)/100,roll:Number($('roll').value),orientation_mode:$('orientation-mode').value,
-    tilt:Number($('tilt').value),tilt_direction:Number($('tilt-direction').value),max_tilt:Number($('max-tilt').value),orientation_timeout:Number($('orientation-timeout').value)};
+    tilt:Number($('tilt').value),tilt_direction:Number($('tilt-direction').value),max_tilt:Number($('max-tilt').value),orientation_timeout:$('orientation-timeout').value===''?null:Number($('orientation-timeout').value)};
 }
-function validSettings(){const s=readSettings();return Boolean(s[s.selection])&&$('settings-form').checkValidity()&&s.begin<s.end&&s.begin>=0&&s.end<=1&&s.tilt<=s.max_tilt;}
+function validSettings(){const s=readSettings();return Boolean(s[s.selection])&&$('settings-form').checkValidity()&&s.begin<s.end&&s.begin>=0&&s.end<=1&&s.tilt<=s.max_tilt&&(s.orientation_timeout===null||s.orientation_timeout===0||s.orientation_timeout>=5);}
 function applySettings(settings){
   const s={...defaults,...settings};selection=s.selection==='edge'?'edge':'face';
   for(const key of ['face','edge']){
@@ -73,7 +73,7 @@ function applySettings(settings){
   for(const key of ['speed','offset','clearance','step'])$(key).value=Math.round(s[key]*1000*100)/100;
   $('scaling').value=s.scaling*100;$('roll').value=s.roll;
   $('orientation-mode').value=s.orientation_mode;
-  for(const key of ['tilt','tilt_direction','max_tilt','orientation_timeout'])$(key.replaceAll('_','-')).value=s[key];
+  for(const key of ['tilt','tilt_direction','max_tilt','orientation_timeout'])$(key.replaceAll('_','-')).value=s[key]??'';
   if([...$('object').options].some(o=>o.value===s.object))$('object').value=s.object;
   changed();
 }
@@ -81,7 +81,10 @@ function changed(){
   $('orientation-hint').textContent=$('orientation-mode').value==='auto'?'Проверяем наклоны и повороты в пределах заданного угла. Только полный маршрут с возвратом разрешает движение.':'Используются заданные наклон, направление и поворот. Конец горелки остаётся на заданном пути.';
   $('mode-face').classList.toggle('selected',selection==='face');$('mode-edge').classList.toggle('selected',selection==='edge');
   $('face').hidden=selection!=='face';$('edge').hidden=selection!=='edge';
-  const s=readSettings();$('scaling-value').textContent=`${$('scaling').value}%`;
+  const s=readSettings();
+  $('orientation-timeout').placeholder=s.orientation_mode==='auto'&&s.selection==='face'&&s.face==='seam_tee_base_front'
+    ?'Все варианты':'120';
+  $('scaling-value').textContent=`${$('scaling').value}%`;
   const highSpeed=s.scaling>0.5;
   $('scaling-warning').hidden=!highSpeed;
   $('scaling-value').classList.toggle('high-speed',highSpeed);
@@ -89,7 +92,7 @@ function changed(){
   $('range-fill').style.width=`${Math.max(0,(s.end-s.begin)*100)}%`;
   $('selection-title').textContent=selection==='face'?seamLabel(s.face):`Ребро ${s.edge.split('__').map(axisName).join(' / ')}`;
   if(geometry)renderSeams();
-  try{localStorage.setItem('weld-studio-settings',JSON.stringify(s));}catch{}
+  try{localStorage.setItem('weld-studio-settings',JSON.stringify({...s,version:2}));}catch{}
   if(geometry)draw();
   clearTimeout(geometryTimer);geometryTimer=setTimeout(refreshGeometry,130);updateControls();
 }
@@ -344,7 +347,7 @@ function renderPlanningProgress(job){
   };
   let label=labels[phase];
   if(job.state==='cancelled'&&phase!=='ready')label+=' · Отменено';
-  if(job.state==='failed'&&phase!=='ready')label+=' · Ошибка';
+  if(job.state==='failed'&&phase!=='ready')label+=job.orientation_search?.stop_reason==='timeout'?' · Истёк лимит времени':' · Ошибка';
   $('planning-progress-label').textContent=label;
   if(total>0){bar.max=total;bar.value=completed;}
   else if(job.state==='running'){bar.removeAttribute('value');}
@@ -356,14 +359,18 @@ function renderJob(){
   const chosen=job?.chosen_orientation;
   $('orientation-result').hidden=!chosen;
   if(chosen){
-    const tilt=chosen.orientation_profile==='sweep'? `Переменный наклон до ${chosen.tilt_deg}°`:
+    const tilt=chosen.orientation_profile==='front_continuous'? `Единый контур · постоянный наклон ${chosen.tilt_deg}°`:
+      chosen.orientation_profile==='sweep'? `Переменный наклон до ${chosen.tilt_deg}°`:
       chosen.orientation_profile==='radial'? `Наклон к центру кольца ${chosen.tilt_deg}°`:
       ['orbit','pipe_plate'].includes(chosen.orientation_profile)? `Поворот по окружности · наклон ${chosen.tilt_deg}°`:
       chosen.orientation_profile==='aimed'? `Наклон к шву до ${chosen.tilt_deg}°`:
       `Наклон ${chosen.tilt_deg}° · направление ${chosen.direction_deg}°`;
     const order=chosen.path_order?.endsWith('reverse')?' · обратный проход':
       chosen.path_order?.startsWith('loop_quarter_')?' · другая точка входа':'';
-    $('orientation-result').textContent=`${tilt} · доп. поворот ${chosen.roll_delta_deg}°${order}`;
+    const lift=chosen.front_lift_mm ? ` · подъём обхода косынки +${chosen.front_lift_mm} мм по Z` : '';
+    const offset=Number.isFinite(chosen.offset_m)
+      ? ` · отступ ${(chosen.offset_m*1000).toLocaleString('ru-RU',{maximumFractionDigits:2})} мм` : '';
+    $('orientation-result').textContent=`${tilt} · доп. поворот ${chosen.roll_delta_deg}°${order}${lift}${offset}`;
   }
   $('operation-type').textContent=job?{preview:'ПРЕДПРОСМОТР',plan:'ПЛАНИРОВАНИЕ',execute:'ВЫПОЛНЕНИЕ'}[job.mode]:'ОЖИДАНИЕ';
   $('operation-phase').textContent=job?job.phase:'Всё начинается с выбора участка';
@@ -451,4 +458,5 @@ window.addEventListener('pointerup',()=>{dragging=null;$('scene-svg').classList.
 $('scene-svg').addEventListener('wheel',event=>{event.preventDefault();zoom=Math.max(.45,Math.min(1.7,zoom*(event.deltaY>0?.92:1.08)));draw();},{passive:false});
 setInterval(()=>{const job=state?.job;const seconds=job?Math.max(0,Math.floor(((job.finished||Date.now()/1000)-job.started))):0;$('elapsed').textContent=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;},1000);
 let saved={};try{saved=JSON.parse(localStorage.getItem('weld-studio-settings')||'{}');}catch{}
+if(saved?.version!==2&&saved?.orientation_timeout===120)saved.orientation_timeout=null;
 applySettings(saved);poll();setInterval(poll,250);

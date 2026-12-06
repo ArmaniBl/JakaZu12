@@ -1,0 +1,38 @@
+{
+  "address": "T4",
+  "stereo_pairs": 9411,
+  "preview_points": 6088,
+  "registration": "pending",
+  "preview_model_signature": "table-preview:be92c171299f1f33e5be4e6d1fde6ef48ab3218604f3f40585d09a7fae5f38f5",
+  "preview_basis": "previous stereo model",
+  "motion": [
+    {
+      "camera": 0,
+      "shift_px": [
+        0.005826810546750494,
+        0.005836029210513516
+      ],
+      "response": 0.9823503003689488
+    },
+    {
+      "camera": 1,
+      "shift_px": [
+        -0.0015982003774297482,
+        -0.016941741014761647
+      ],
+      "response": 0.9780782257608783
+    }
+  ],
+  "bounds_p02_p98_m": [
+    [
+      -0.20704200298394654,
+      -0.8864655118024972,
+      0.03840604637839562
+    ],
+    [
+      -0.10027849066924473,
+      -0.7002592220806441,
+      0.04919721243948263
+    ]
+  ]
+}

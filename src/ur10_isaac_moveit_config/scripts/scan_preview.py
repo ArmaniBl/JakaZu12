@@ -15,6 +15,7 @@ from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.executors import ExternalShutdownException
 from scan_job import fetch_bundle
+from welding_sim.part_preview_fit import workpiece_points
 from rangevision import Bridge
 from auto_workpiece import AutoWorkpiece
 from scan_stream import CaptureLoop, scanner_request
@@ -169,7 +170,8 @@ def main():
     message = None
     if table_preview:
         try:
-            message = cloud_message(table_preview.reference_cloud(), 'world')
+            reference = workpiece_points(table_preview.reference_cloud(), table_preview.tabletop_z)
+            message = cloud_message(reference, 'world')
         except (OSError, ValueError) as error:
             node.get_logger().warning(f'Stereo reference cloud unavailable: {error}')
     next_fetch = 0.
@@ -267,13 +269,14 @@ def main():
                     if bundle is not None and 'table_points_m' in bundle:
                         capture_id = bundle['capture_id']
                         points = bundle['table_points_m']
-                        stride = max(1, (len(points)+29999)//30000)
-                        remember_display(cloud_message(points[::stride], 'world'), capture_id, time.time())
+                        foreground = workpiece_points(points, table_preview.tabletop_z)
+                        stride = max(1, (len(foreground)+29999)//30000)
+                        remember_display(cloud_message(foreground[::stride], 'world'), capture_id, time.time())
                         report_table_progress(capture_id, 'COMPLETE')
                         previous = capture_id
-                        if auto_workpiece:
+                        if auto_workpiece and table_preview.allow_auto_fit:
                             pending_fit = (bundle, points)
-                        node.get_logger().info(f'Table stereo preview: {len(points)} points, capture {capture_id}')
+                        node.get_logger().info(f'Table stereo preview: {len(foreground)}/{len(points)} workpiece points, capture {capture_id}')
                     elif bundle is not None and bundle['capture_id'] != previous and not table_preview:
                         points = np.asarray(bundle['camera_points_mm'], dtype=float) * .001
                         if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():

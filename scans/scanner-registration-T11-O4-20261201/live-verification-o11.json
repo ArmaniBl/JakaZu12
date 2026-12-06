@@ -1,0 +1,12 @@
+{
+  "capture_id": "b706a5142ca74490aebd95013bf4a221",
+  "points": 13064,
+  "frame": "world",
+  "median_z_m": 0.010479517056409706,
+  "exposure_us": 100000.0,
+  "camera_ids": {
+    "0": "EBP25020013",
+    "1": "EBP25020051"
+  },
+  "auto_fit": false
+}

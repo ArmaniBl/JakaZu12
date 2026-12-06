@@ -1,6 +1,7 @@
 """Visual-only stereo reconstruction using surveyed tabletop references."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -8,14 +9,33 @@ import subprocess
 import numpy as np
 
 
+def capture_archive_path(configured_path):
+    override = os.environ.get('JAKA_SCANNER_CAPTURES_PATH')
+    if override:
+        return Path(override).expanduser()
+    if configured_path != 'windows-station':
+        return Path(configured_path).expanduser()
+    local_appdata = subprocess.check_output([
+        'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        "[Console]::Write([Environment]::GetFolderPath('LocalApplicationData'))",
+    ], text=True, encoding='utf-8', timeout=12).strip()
+    if not local_appdata:
+        raise ValueError('Windows LocalApplicationData is unavailable')
+    station_root = subprocess.check_output(
+        ['wslpath', '-a', '-u', local_appdata], text=True, timeout=5).strip()
+    return Path(station_root) / 'WeldingStation/scanner/сканер/temp'
+
+
 class TableStereoPreview:
     def __init__(self, config_path):
         config_path = Path(config_path)
         config = json.loads(config_path.read_text())
         self.reference = config_path.parent / config['reference_cloud']
-        self.archives = Path(config['captures_path'])
+        self.archives = capture_archive_path(config['captures_path'])
         self.devices = config['camera_ids']
         self.tabletop_z = float(config['tabletop_z_m'])
+        self.allow_auto_fit = config.get('allow_auto_fit', True)
         model_path = config_path.parent / config['camera_model']
         model = model_path.read_bytes()
         self.cameras = json.loads(model)['models']

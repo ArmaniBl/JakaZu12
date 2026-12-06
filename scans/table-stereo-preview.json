@@ -1,0 +1,24 @@
+{
+    "reference_cloud":  "scanner-registration-T11-O4-20261201/P11/boosted-capture/cloud-in-world-m.npy",
+    "camera_model":  "scanner-registration-T11-O4-20261201/rviz-stereo-model.json",
+    "captures_path":  "windows-station",
+    "camera_ids":  {
+                       "0":  "EBP25020013",
+                       "1":  "EBP25020051"
+                   },
+    "tabletop_z_m":  0.01,
+    "held_out_error_mm":  10.276842131203578,
+    "registered":  false,
+    "allow_auto_fit":  true,
+    "reference_addresses":  [
+                                "T11",
+                                "T4",
+                                "O4",
+                                "O11"
+                            ],
+    "working_region":  [
+                           "T11",
+                           "P4"
+                       ],
+    "working_region_validation":  "scanner-registration-T11-O4-20261201/working-region-P-validation.json"
+}

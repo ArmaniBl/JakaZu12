@@ -1,0 +1,303 @@
+{
+  "address": "P4",
+  "status": "complete",
+  "display": {
+    "id": 3,
+    "name": "\\\\.\\DISPLAY2",
+    "builtin": false,
+    "main": false,
+    "mirrors": 0,
+    "pixels_w": 1280,
+    "pixels_h": 768,
+    "points_w": 1280,
+    "points_h": 768,
+    "x": 1920,
+    "y": 0
+  },
+  "exposure_us": 100000.0,
+  "gain": 12.0,
+  "patterns": [
+    {
+      "index": 0,
+      "kind": "white"
+    },
+    {
+      "index": 1,
+      "kind": "black"
+    },
+    {
+      "index": 2,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 10,
+      "inverse": false
+    },
+    {
+      "index": 3,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 10,
+      "inverse": true
+    },
+    {
+      "index": 4,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 9,
+      "inverse": false
+    },
+    {
+      "index": 5,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 9,
+      "inverse": true
+    },
+    {
+      "index": 6,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 8,
+      "inverse": false
+    },
+    {
+      "index": 7,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 8,
+      "inverse": true
+    },
+    {
+      "index": 8,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 7,
+      "inverse": false
+    },
+    {
+      "index": 9,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 7,
+      "inverse": true
+    },
+    {
+      "index": 10,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 6,
+      "inverse": false
+    },
+    {
+      "index": 11,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 6,
+      "inverse": true
+    },
+    {
+      "index": 12,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 5,
+      "inverse": false
+    },
+    {
+      "index": 13,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 5,
+      "inverse": true
+    },
+    {
+      "index": 14,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 4,
+      "inverse": false
+    },
+    {
+      "index": 15,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 4,
+      "inverse": true
+    },
+    {
+      "index": 16,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 3,
+      "inverse": false
+    },
+    {
+      "index": 17,
+      "kind": "gray",
+      "axis": "x",
+      "bit": 3,
+      "inverse": true
+    },
+    {
+      "index": 18,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 9,
+      "inverse": false
+    },
+    {
+      "index": 19,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 9,
+      "inverse": true
+    },
+    {
+      "index": 20,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 8,
+      "inverse": false
+    },
+    {
+      "index": 21,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 8,
+      "inverse": true
+    },
+    {
+      "index": 22,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 7,
+      "inverse": false
+    },
+    {
+      "index": 23,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 7,
+      "inverse": true
+    },
+    {
+      "index": 24,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 6,
+      "inverse": false
+    },
+    {
+      "index": 25,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 6,
+      "inverse": true
+    },
+    {
+      "index": 26,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 5,
+      "inverse": false
+    },
+    {
+      "index": 27,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 5,
+      "inverse": true
+    },
+    {
+      "index": 28,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 4,
+      "inverse": false
+    },
+    {
+      "index": 29,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 4,
+      "inverse": true
+    },
+    {
+      "index": 30,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 3,
+      "inverse": false
+    },
+    {
+      "index": 31,
+      "kind": "gray",
+      "axis": "y",
+      "bit": 3,
+      "inverse": true
+    },
+    {
+      "index": 32,
+      "kind": "phase",
+      "axis": "x",
+      "phase": 0,
+      "period": 16
+    },
+    {
+      "index": 33,
+      "kind": "phase",
+      "axis": "x",
+      "phase": 1,
+      "period": 16
+    },
+    {
+      "index": 34,
+      "kind": "phase",
+      "axis": "x",
+      "phase": 2,
+      "period": 16
+    },
+    {
+      "index": 35,
+      "kind": "phase",
+      "axis": "x",
+      "phase": 3,
+      "period": 16
+    },
+    {
+      "index": 36,
+      "kind": "phase",
+      "axis": "y",
+      "phase": 0,
+      "period": 16
+    },
+    {
+      "index": 37,
+      "kind": "phase",
+      "axis": "y",
+      "phase": 1,
+      "period": 16
+    },
+    {
+      "index": 38,
+      "kind": "phase",
+      "axis": "y",
+      "phase": 2,
+      "period": 16
+    },
+    {
+      "index": 39,
+      "kind": "phase",
+      "axis": "y",
+      "phase": 3,
+      "period": 16
+    },
+    {
+      "index": 40,
+      "kind": "white_check"
+    }
+  ],
+  "device_ids": {
+    "0": "EBP25020013",
+    "1": "EBP25020051"
+  }
+}

@@ -75,8 +75,8 @@ PIPE_PLATE_WRIST_PROFILE = (
 )
 
 
-def pipe_plate_orientations(q, seam, center, up):
-    """Apply the sampled wrist profile while leaving each pipe TCP position unchanged."""
+def pipe_plate_orientations(q, seam, center, up, *, smooth=False):
+    """Apply the pipe wrist profile without changing any TCP positions."""
     radial = seam[0] - center
     radial -= (radial @ up) * up
     radii = seam - center
@@ -85,6 +85,16 @@ def pipe_plate_orientations(q, seam, center, up):
     angles[-1] = 360.
     orientations = orbit_orientations(q, seam, center, up, 35., -90.)
     anchor_angles, anchor_roll, anchor_heading = np.asarray(PIPE_PLATE_WRIST_PROFILE).T
+    if smooth:
+        # Ease the roll and heading together over the whole transition.
+        # Match the original endpoints with zero correction rate at each end.
+        fraction = np.clip((angles - anchor_angles[0]) / (anchor_angles[-1] - anchor_angles[0]), 0., 1.)
+        blend = fraction**3 * (10. + fraction * (-15. + 6. * fraction))
+        roll_delta = blend * math.radians(anchor_roll[-1] - anchor_roll[0])
+        heading_delta = blend * math.radians(anchor_heading[-1] - anchor_heading[0])
+        heading = Rotation.from_rotvec(heading_delta[:, None] * up)
+        local_roll = Rotation.from_rotvec(roll_delta[:, None] * np.array([0., 0., 1.]))
+        return (heading * Rotation.from_quat(orientations) * local_roll).as_quat()
     anchors = []
     for angle, roll, heading in zip(anchor_angles, anchor_roll, anchor_heading):
         point = center + Rotation.from_rotvec(math.radians(angle) * up).apply(radial)
@@ -126,6 +136,38 @@ def aimed_orientations(q, seam, points, max_tilt, bias, roll):
             * Rotation.from_quat(tilted_orientation(q, roll=roll))).as_quat()
 
 
+def target_seam_orientations(orientations, nominal, seam, points, max_tilt):
+    """Point tool +Z at each corresponding seam point, retaining wrist roll."""
+    target = np.asarray(seam) - np.asarray(points)
+    distances = np.linalg.norm(target, axis=1)
+    selected = Rotation.from_quat(np.broadcast_to(orientations, (len(target), 4)))
+    old_axis = selected.as_matrix()[:, :, 2]
+    target = np.divide(target, distances[:, None], out=old_axis.copy(), where=distances[:, None] > 1e-10)
+    reference = rotation(nominal)[:, 2]
+    tilt = np.arccos(np.clip(target @ reference, -1., 1.))
+    if np.any((distances > 1e-10) & (tilt > math.radians(max_tilt) + 1e-8)):
+        raise ValueError(f'TCP cannot point at the seam within the {max_tilt:g}? tilt limit')
+    cross = np.cross(old_axis, target)
+    sine = np.linalg.norm(cross, axis=1)
+    cosine = np.sum(old_axis * target, axis=1)
+    axis = np.divide(cross, sine[:, None], out=selected.as_matrix()[:, :, 0].copy(),
+                     where=sine[:, None] > 1e-10)
+    return (Rotation.from_rotvec(axis * np.arctan2(sine, cosine)[:, None]) * selected).as_quat()
+
+
+def pipe_target_standoff(orientations, seam, points, center, rise):
+    """Find a higher pipe TCP path along the axes of a sampled wrist profile."""
+    seam = np.asarray(seam)
+    points = np.asarray(points)
+    away = -Rotation.from_quat(orientations).as_matrix()[:, :, 2]
+    radial = seam[:, :2] - np.asarray(center)[:2]
+    if np.any(away[:, 2] <= 0.) or np.any(np.sum(away[:, :2] * radial, axis=1) < -1e-9):
+        raise ValueError('Pipe TCP profile would approach from inside the tube or below the plate')
+    previous_distance = np.linalg.norm(points - seam, axis=1)
+    vertical_distance = (points[:, 2] - seam[:, 2] + rise) / away[:, 2]
+    return seam + away * np.maximum(previous_distance, vertical_distance)[:, None]
+
+
 def standoff_orientations(normal, max_tilt):
     """Sample postures for reaching a face with a non-contact probe."""
     down = np.array([0., 0., -1.])
@@ -137,7 +179,38 @@ def standoff_orientations(normal, max_tilt):
             yield tilted_orientation(q, tilt, -roll, roll)
 
 
-def route_candidates(paths, options, max_tilt, *, allow_reordering, near_joint=False):
+def probe_orientations():
+    """Sample torch directions over the full sphere, starting near downward."""
+    upright = Rotation.from_rotvec([math.pi, 0., 0.])
+    for tilt in (0., 30., 60., 15., 45., *range(75, 181, 15)):
+        headings = (0.,) if tilt in (0., 180.) else (0., 90., 180., 270.)
+        for heading in headings:
+            direction = upright * Rotation.from_euler('ZY', [heading, tilt], degrees=True)
+            for roll in (0., 90., -90., 180.):
+                yield (direction * Rotation.from_euler('Z', roll, degrees=True)).as_quat()
+
+
+def front_contour_candidates(paths, options, max_tilt, *, automatic, allow_reordering):
+    """Try fixed wrist postures over the complete five-leg front seam."""
+    edge, seam, points, nominal = paths[0]
+    traversals = [('forward', paths)]
+    if allow_reordering:
+        traversals.append(('reverse', [(edge, seam[::-1], points[::-1], nominal)]))
+    if not automatic:
+        return [('front_continuous_0mm', 'forward', paths, *options[0])]
+    rolls = (0., -90., 90., 180., -45., 45., -135., 135.)
+    flat = [(0., 0., roll) for roll in rolls]
+    mild = [(min(20., max_tilt), (heading - roll) % 360., roll)
+            for heading in (270., 90., 0., 180.) for roll in rolls]
+    preferred = (min(20., max_tilt), 270., 90.)
+    postures = list(dict.fromkeys([options[0], preferred, *flat, *mild, *options]))
+    return [(f'front_continuous_{lift}mm', kind, order, *angles)
+            for angles in postures for lift in (0, 5, 10, 15, 20, 25, 30)
+            for kind, order in traversals]
+
+
+def route_candidates(paths, options, max_tilt, *, allow_reordering, near_joint=False,
+                     pipe_wrist=False):
     """Order the sampled postures and traversals without changing the selected points."""
     nominal = [('fixed', 'forward', paths, *angles) for angles in options]
     if not allow_reordering or len(paths) != 1:
@@ -172,6 +245,20 @@ def route_candidates(paths, options, max_tilt, *, allow_reordering, near_joint=F
     if max_tilt <= 0:
         return search
 
+    if getattr(edge, 'segment_normals', None) is not None:
+        raised = [
+            (f'front_standoff_{height}mm', *traversal, 0., 0., roll)
+            for roll in (-90., 0., 90., 180., -45., 45., -135., 135.)
+            for height in (10, 5, 20)
+            for traversal in traversals
+        ]
+        sectional = [
+            (f'front_sections_{height}mm', *traversal, 0., 0., roll)
+            for roll in (-90., 0., 90., 180., -45., 45., -135., 135.)
+            for height in (10, 5, 20)
+            for traversal in traversals
+        ]
+        search[:0] = [*raised[:2], *sectional, *raised[2:]]
     circular = getattr(edge, 'radial_offset_center', None) is not None
     if circular:
         variable = [
@@ -186,7 +273,9 @@ def route_candidates(paths, options, max_tilt, *, allow_reordering, near_joint=F
         ]
     for index, candidate in enumerate(variable):
         search.insert(2 + index * 2, candidate)
-    if near_joint:
+    pipe_loop = pipe_wrist and circular and closed and getattr(edge, 'id', '') == 'seam_pipe_base'
+    preferred_pipe = []
+    if near_joint or pipe_loop:
         rolls = (0., 90., -90., 180., 45., -45., 135., -135.)
         aimed = [
             ('aimed', *traversals[index % len(traversals)], max_tilt, bias, roll)
@@ -204,10 +293,24 @@ def route_candidates(paths, options, max_tilt, *, allow_reordering, near_joint=F
             quarter = next((item for item in traversals if item[0] == 'loop_quarter_1'), None)
             if quarter is not None and max_tilt >= 35. and getattr(edge, 'id', '') == 'seam_pipe_base':
                 kind, [(edge, ring, tcp, q)] = quarter
-                aimed[:0] = [
-                    ('pipe_plate', *quarter, 35., 0., -90.),
-                    ('pipe_plate', f'{kind}_reverse', [(edge, ring[::-1], tcp[::-1], q)], 35., 0., -90.),
+                backward = (f'{kind}_reverse', [(edge, ring[::-1], tcp[::-1], q)])
+                standoffs = [
+                    ('pipe_standoff_5mm', *quarter, 35., 0., -90.),
+                    ('pipe_standoff_5mm', *backward, 35., 0., -90.),
+                    ('pipe_standoff_10mm', *quarter, 35., 0., -90.),
+                    ('pipe_standoff_10mm', *backward, 35., 0., -90.),
                 ]
+                profiles = [
+                    ('pipe_plate_smooth', *backward, 35., 0., -90.),
+                    ('pipe_plate_smooth', *quarter, 35., 0., -90.),
+                    ('pipe_plate', *quarter, 35., 0., -90.),
+                    ('pipe_plate', *backward, 35., 0., -90.),
+                ]
+                if pipe_loop:
+                    preferred_pipe = [standoffs[i] for i in (1, 3, 0, 2)]
+                else:
+                    profiles = standoffs + profiles
+                aimed[:0] = profiles
         for index, candidate in enumerate(aimed):
             search.insert(1 + index * 2, candidate)
-    return search
+    return preferred_pipe + search

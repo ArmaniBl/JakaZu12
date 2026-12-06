@@ -38,7 +38,7 @@ class WebWorkpieceTests(unittest.TestCase):
                 self.controller.replace_workpiece({'shape':shape})
                 argv=run.call_args.args[0]
                 self.assertNotIn('--center', argv)
-                self.assertEqual(float(argv[argv.index('--table-top') + 1]), .005)
+                self.assertEqual(float(argv[argv.index('--table-top') + 1]), .010)
 
     def test_unknown_form_and_no_scene_are_rejected(self):
         with patch('welding_sim.web_control.subprocess.run') as run:

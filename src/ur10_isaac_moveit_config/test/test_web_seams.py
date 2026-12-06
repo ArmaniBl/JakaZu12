@@ -72,8 +72,7 @@ class WebSeamTests(unittest.TestCase):
         directory = ROOT/'src/jaka_zu12_moveit_config/config/workpiece_models'
         for part, ids in (
                 ('02-tee-gusset', {
-                    'seam_tee_base_back', 'seam_tee_base_front_left', 'seam_tee_base_front_right',
-                    'seam_gusset_base_left', 'seam_gusset_base_right', 'seam_gusset_base_toe',
+                    'seam_tee_base_back', 'seam_tee_base_front',
                     'seam_gusset_web_left', 'seam_gusset_web_right', 'seam_gusset_web_top',
                 }),
                 ('04-pipe-plate', {'seam_pipe_base'}),
@@ -111,9 +110,7 @@ class WebSeamTests(unittest.TestCase):
         self.assertEqual(object_geometry(obj).selectable_seams, geometry.selectable_seams)
 
         endpoints = {
-            'seam_tee_base_front_left': [[-100, 3, 7], [70, 3, 7]],
-            'seam_tee_base_front_right': [[78, 3, 7], [100, 3, 7]],
-            'seam_gusset_base_left': [[70, 3, 7], [70, 42, 7]],
+            'seam_tee_base_front': [[-100, 3, 7], [100, 3, 7]],
             'seam_gusset_web_right': [[78, 3, 8], [78, 3, 47]],
         }
         for name, expected in endpoints.items():
@@ -123,6 +120,25 @@ class WebSeamTests(unittest.TestCase):
                 seam, tool = np.array(payload['seam']), np.array(payload['tool'])
                 np.testing.assert_allclose(seam[[0,-1]] * 1000, expected)
                 np.testing.assert_allclose(np.linalg.norm(tool-seam, axis=1), .008)
+
+        front = geometry.contour('seam_tee_base_front')
+        corners = np.array([[-100,3,7], [70,3,7], [70,42,7], [78,42,7], [78,3,7], [100,3,7]])
+        seam, tool, _ = front.path(offset=.008)
+        locations = [np.flatnonzero(np.all(np.isclose(seam * 1000, corner), axis=1))[0]
+                     for corner in corners]
+        self.assertEqual(locations, sorted(locations))
+        self.assertAlmostEqual(front.length, .278)
+        self.assertGreater(tool[locations[2], 1], seam[locations[2], 1])
+        self.assertGreater(tool[locations[3], 1], seam[locations[3], 1])
+
+        legacy = dict(model)
+        legacy_ids = ('seam_tee_base_front_left', 'seam_gusset_base_left', 'seam_gusset_base_toe',
+                      'seam_gusset_base_right', 'seam_tee_base_front_right')
+        legacy['seams'] = [entry for entry in model['seams'] if entry['id'] != front.id]
+        legacy['seams'].extend(dict(id=name, vertices_mm=corners[i:i+2].tolist(), normal=[0,0,1])
+                               for i, name in enumerate(legacy_ids))
+        self.assertEqual(set(object_geometry(preview_object(legacy)).selectable_seams),
+                         set(geometry.selectable_seams))
 
     def test_pipe_joint_is_closed_and_offset_away_from_both_surfaces(self):
         path = ROOT/'src/jaka_zu12_moveit_config/config/workpiece_models/04-pipe-plate.json'
